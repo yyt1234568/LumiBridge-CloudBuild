@@ -75,10 +75,15 @@ public final class LumiSources implements Process {
     private static final ThreadLocal<LumiLiveBridge.ProxyBinding> BOUND_PROXY=new ThreadLocal<>();
     public static void clearProxyContext(){BOUND_PROXY.remove();}
     public static LumiLiveBridge.ProxyBinding boundLiveProxy(){return BOUND_PROXY.get();}
-    static synchronized void clearGrants(){grants.clear();LumiLiveBridge.clear();}
+    static synchronized void clearGrants(){grants.clear();LumiLiveBridge.clear();LumiIndependentLive.clear();}
     static synchronized void revokeLiveGrants(String owner,String source,String id){
         grants.entrySet().removeIf(e->{LumiLiveBridge.ProxyBinding bound=e.getValue().bound;
             if(bound==null||!bound.matches(owner,source,id))return false;
+            bound.revoked=true;return true;});
+    }
+    static synchronized void revokeLiveSourceGrants(String owner,String source){
+        grants.entrySet().removeIf(e->{LumiLiveBridge.ProxyBinding bound=e.getValue().bound;
+            if(bound==null||!bound.owner.equals(owner)||!bound.source.equals(source))return false;
             bound.revoked=true;return true;});
     }
     private static synchronized void grant(String peer,String url,LumiLiveBridge.ProxyBinding bound){
@@ -252,36 +257,44 @@ public final class LumiSources implements Process {
     static JsonElement tree(Object value){if(value instanceof Collection)return JSON.toJsonTree(new ArrayList<>((Collection<?>)value));if(value instanceof Map)return JSON.toJsonTree(new LinkedHashMap<>((Map<?,?>)value));return JSON.toJsonTree(value);}
     static JsonArray parses(VodConfig v){return LumiRemoteParser.manifest(v,sourceId());}
     static JsonArray rules(VodConfig v){JsonArray a=new JsonArray();if(v!=null&&v.getRules()!=null)for(Rule r:v.getRules()){if(r==null)continue;JsonObject j=new JsonObject();j.addProperty("name",r.getName());j.add("hosts",tree(r.getHosts()));j.add("regex",tree(r.getRegex()));j.add("exclude",tree(r.getExclude()));a.add(j);}return a;}
-    static JsonArray groups(Live live){
+    static JsonArray groups(Live live){return groups(live,false);}
+    static JsonArray groups(Live live,boolean independent){
         JsonArray groups=new JsonArray();
         // A native pass override can discard the original password during group parsing.
         // Never project that private local override into a remote view.
-        if(live.lumiRemoteRestricted())return groups;
+        if(!live.lumiRemoteProjectionSafe()||live.lumiRemoteRestricted())return groups;
         if(live.getGroups()!=null)for(Group group:live.getGroups()){
             if(!LumiLiveBridge.publicGroup(group))continue;
             JsonArray channels=new JsonArray();
             if(group.getChannel()!=null)for(Channel ch:group.getChannel()){
                 if(ch==null||ch.getUrls()==null||ch.getUrls().isEmpty())continue;
-                channels.add(LumiLiveBridge.channel(ch,!live.getApi().isEmpty()));
+                JsonObject channel=LumiLiveBridge.channel(ch,independent||!live.getApi().isEmpty());
+                if(independent){JsonArray safe=new JsonArray();for(JsonElement u:channel.getAsJsonArray("urls"))if(LumiRemoteParser.publicMedia(u.getAsString()))safe.add(u);channel.add("urls",safe);}
+                channels.add(channel);
             }
             if(channels.size()>0){JsonObject item=new JsonObject();item.addProperty("group",group.getName());item.add("channels",channels);groups.add(item);}
         }return groups;
     }
     static JsonArray lives(LiveConfig l){
-        JsonArray a=new JsonArray();if(l==null||l.getLives()==null||!LumiLiveBridge.shared())return a;
-        String source=sourceId();int ordinal=0;
-        for(Live live:l.getLives()){
-            int index=ordinal++;if(live==null||a.size()>=128||live.lumiRemoteRestricted())continue;
-            JsonObject j=new JsonObject();j.addProperty("name",live.getName());j.addProperty("timeZone",live.getTimeZone());
+        if(l==null||l.getLives()==null||!LumiLiveBridge.shared())return new JsonArray();
+        return liveRows(l.getLives(),sourceId(),false);
+    }
+    static JsonArray liveRows(List<Live> lives,String source,boolean independent){
+        JsonArray a=new JsonArray();int ordinal=0;
+        for(Live live:lives){
+            int index=ordinal++;if(live==null||a.size()>=128||!live.lumiRemoteProjectionSafe()||live.lumiRemoteRestricted())continue;
+            JsonObject j=new JsonObject();j.addProperty("name",live.getName());j.addProperty("timeZone",live.getZoneId().getId());
+            String persistent=LumiLiveBridge.uniqueStableLive(source,live,lives);if(!persistent.isEmpty())j.addProperty("bridgeStableLiveId",persistent);
             if(!live.getApi().isEmpty()&&!live.lumiInlineDeclared()){
                 if(!LumiLiveBridge.dynamicAllowed(live))continue;
                 String liveID=LumiLiveBridge.id(source,index,live);
                 j.addProperty("bridgeLiveId",liveID);j.addProperty("bridgeDynamic",true);
                 j.addProperty("bridgeLiveAvailable",LumiLiveBridge.loadedCsp(live));
-                j.addProperty("url","./"+LumiLiveBridge.route(source,liveID));
+                j.addProperty("url","./"+(independent?LumiIndependentLive.PREFIX+source+"-"+liveID:LumiLiveBridge.route(source,liveID)));
+                LumiLiveBridge.parentGuide(j,live);
                 // No dynamic package/crawler/API/extension/address/headers in the manifest.
             }else{
-                JsonArray groups=groups(live);
+                JsonArray groups=groups(live,independent);
                 // Inline declaration or already parsed groups are authoritative, including an
                 // empty/malformed/all-protected list. A fallback URL/alias would let the
                 // consumer re-fetch the discarded protected group as an ordinary playlist.
@@ -289,14 +302,20 @@ public final class LumiSources implements Process {
                     if(groups.size()==0)continue;
                     j.add("groups",groups);
                 }else{
-                    if(!LumiMediaContract.httpMedia(live.getUrl()))continue;
+                    if(!LumiMediaContract.httpMedia(live.getUrl())||independent&&!LumiRemoteParser.publicMedia(live.getUrl()))continue;
                     j.addProperty("url",live.getUrl());
                 }
-                j.addProperty("ua",live.getUa());j.addProperty("referer",live.getReferer());j.addProperty("origin",live.getOrigin());j.addProperty("epg",live.getEpg());
-                if(live.getHeader()!=null)j.add("header",playbackHeaders(live.getHeader()));
-                if(live.getCatchup()!=null)j.add("catchup",JSON.toJsonTree(live.getCatchup()));
+                j.addProperty("ua",live.getUa());j.addProperty("referer",live.getReferer());j.addProperty("origin",live.getOrigin());
+                if(independent)LumiLiveBridge.parentGuide(j,live);else j.addProperty("epg",live.getEpg());
+                if(live.getHeader()!=null){
+                    JsonObject h=playbackHeaders(live.getHeader());
+                    if(independent){List<String> remove=new ArrayList<>();for(Map.Entry<String,JsonElement> e:h.entrySet())if(e.getKey().equalsIgnoreCase("Cookie"))remove.add(e.getKey());for(String k:remove)h.remove(k);}
+                    j.add("header",h);
+                }
+                if(!independent&&live.getCatchup()!=null)j.add("catchup",JSON.toJsonTree(live.getCatchup()));
             }
-            a.add(j);
+            // A native parser may start after the first read; never publish its newly mutated group model.
+            if(live.lumiRemoteProjectionSafe()&&!live.lumiRemoteRestricted())a.add(j);
         }return a;
     }
     static String pendingHost(String url){try{return new URI(url).getHost();}catch(Exception e){return "";}}
@@ -471,9 +490,9 @@ public final class LumiSources implements Process {
             if("pending".equals(cap)&&!"status".equals(route))return error(Status.FORBIDDEN,"subscription_grant_required");
             // Local safety pause cannot be cleared by a paired remote device, even a valid signed switch.
             // Status, identity/pairing and permission revocation remain accessible.
-            if(LumiBridgePause.paused()&&(siteCall||route.equals("switch")||route.equals("reload")||route.equals("pinCandidate")||route.equals("pinApprove")))
+            if(LumiBridgePause.paused()&&(siteCall||route.equals("switch")||route.equals("reload")||route.equals("switchLive")||route.equals("commitLive")||route.equals("liveConfig")||route.equals("pinCandidate")||route.equals("pinApprove")))
                 return error(Status.CONFLICT,LumiBridgePause.reason());
-            if(localPlayback()&&(siteCall||route.equals("config")||route.equals("switch")||route.equals("reload")||route.equals("pinCandidate")||route.equals("pinApprove")||route.equals("pinRevoke")))
+            if(localPlayback()&&(siteCall||route.equals("config")||route.equals("switch")||route.equals("reload")||route.equals("switchLive")||route.equals("commitLive")||route.equals("liveConfig")||route.equals("pinCandidate")||route.equals("pinApprove")||route.equals("pinRevoke")))
                 return error(Status.CONFLICT,"local_playback_active");
             if(post&&("switch".equals(route)||"reload".equals(route)))requestTrace=LumiTrace.request(token,route);
             else if(post&&"switchChallenge".equals(route))requestTrace=LumiTrace.request(token,"switch_challenge");
@@ -492,6 +511,42 @@ public final class LumiSources implements Process {
                 if(!post)return error(Status.METHOD_NOT_ALLOWED,"method");
                 if(!"granted".equals(cap))return error(Status.FORBIDDEN,"subscription_grant_required");
                 return pinAction(token,route,body(s));
+            }
+            if(route.equals("switchLive")){
+                if(!post)return error(Status.METHOD_NOT_ALLOWED,"method");
+                if(!"granted".equals(cap))return error(Status.FORBIDDEN,"subscription_grant_required");
+                JsonObject input=body(s);String url=checkedURL(field(input,"url"));
+                String key=LumiTrust.signedLive(token,field(input,"nonce"),url,field(input,"signature"));
+                if(key==null)return error(Status.FORBIDDEN,"live_signature_invalid");
+                return switchLive(url,token,key);
+            }
+            if(route.equals("commitLive")||route.equals("cancelLive")){
+                if(!post)return error(Status.METHOD_NOT_ALLOWED,"method");
+                if(!"granted".equals(cap))return error(Status.FORBIDDEN,"subscription_grant_required");
+                JsonObject input=body(s);
+                if(input.entrySet().size()!=5)return error(Status.BAD_REQUEST,"invalid_request");
+                String action=route.equals("commitLive")?"commit":"cancel";
+                String candidate=field(input,"candidateId"),source=field(input,"sourceId"),previous=field(input,"previousSourceId");
+                String key=LumiTrust.signedLiveTransaction(token,field(input,"nonce"),action,candidate,source,previous,field(input,"signature"));
+                if(key==null)return error(Status.FORBIDDEN,"live_signature_invalid");
+                return confirmLive(token,key,action,candidate,source,previous);
+            }
+            if(route.equals("liveCandidate")){
+                if(!get)return error(Status.METHOD_NOT_ALLOWED,"method");
+                if(!"granted".equals(cap))return error(Status.FORBIDDEN,"subscription_grant_required");
+                if(s.getParms().size()!=1)return error(Status.BAD_REQUEST,"invalid_request");
+                boolean locked=false;
+                try{
+                    if(!(locked=SOURCE.readLock().tryLock(1,TimeUnit.SECONDS)))return error(Status.CONFLICT,"busy");
+                    return ok(LumiIndependentLive.receipt(token,s.getParms().get("candidate")).response());
+                }catch(InterruptedException stop){throw stop;}
+                catch(Exception failure){return independentLiveFailure(failure);}
+                finally{if(locked)SOURCE.readLock().unlock();}
+            }
+            if(route.equals("liveConfig")||route.startsWith(LumiIndependentLive.PREFIX)){
+                if(!get)return error(Status.METHOD_NOT_ALLOWED,"method");
+                if(!"granted".equals(cap))return error(Status.FORBIDDEN,"subscription_grant_required");
+                return independentLiveResponse(route,token,s.getParms(),lan,peer);
             }
             if(route.equals("reload")){
                 if(!post)return error(Status.METHOD_NOT_ALLOWED,"method");
@@ -515,7 +570,7 @@ public final class LumiSources implements Process {
             }
             if(!get)return error(Status.METHOD_NOT_ALLOWED,"method");
             if(route.equals("status")){
-                JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.7.2");j.addProperty("build",27);j.addProperty("subscriptionGrant",cap);
+                JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.7.3");j.addProperty("build",28);if("granted".equals(cap))j.add("bridgeCapabilities",LumiRemoteParser.capabilities());j.addProperty("subscriptionGrant",cap);
                 SiteDiagnostic site=latestSite;
                 j.addProperty("lastSiteFailure","pending".equals(cap)||site==null||site.config!=v||!site.owner.equals(LumiTrust.enc(LumiTrust.hash(token)))?"":site.problem.detail);
                 if(!"pending".equals(cap)){
@@ -562,6 +617,77 @@ public final class LumiSources implements Process {
             return error(Status.NOT_FOUND,"not_found");
         }catch(IllegalArgumentException|IllegalStateException|JsonParseException e){LumiTrace.failure(e);return error(Status.BAD_REQUEST,"invalid_request");}catch(InterruptedException e){Thread.currentThread().interrupt();return error(Status.SERVICE_UNAVAILABLE,"interrupted");}catch(Exception e){LumiTrace.failure(e);return error(Status.INTERNAL_ERROR,"unavailable");}finally{if(requestTrace!=null)requestTrace.close();permits.release();}
     }
+    private Response switchLive(String url,String token,String key)throws InterruptedException{
+        if(!SWITCH.tryAcquire())return error(Status.CONFLICT,"busy");
+        boolean locked=false;
+        try(LumiUiBoundary.Scope ui=LumiUiBoundary.remote()){
+            if(!(locked=SOURCE.writeLock().tryLock(1,TimeUnit.SECONDS)))return error(Status.CONFLICT,"busy");
+            if(LumiBridgePause.paused())return error(Status.CONFLICT,LumiBridgePause.reason());
+            if(localPlayback())return error(Status.CONFLICT,"local_playback_active");
+            if(SourceManager.busy()||restoreBusy()||LumiRemoteParser.pending()||LumiLiveBridge.pending())return error(Status.CONFLICT,"busy");
+            if(!LumiTrust.stillGranted(token,key))return error(Status.FORBIDDEN,"subscription_grant_required");
+            LumiIndependentLive.Candidate candidate=LumiIndependentLive.prepare(token,key,url);
+            if(ui.probe().requested())return error(Status.CONFLICT,"live_scope_changed");
+            return ok(candidate.response());
+        }catch(InterruptedException interrupted){throw interrupted;}
+        catch(Exception|LinkageError failure){return independentLiveFailure(failure);}
+        finally{if(locked)SOURCE.writeLock().unlock();SWITCH.release();}
+    }
+    private Response confirmLive(String token,String key,String action,String candidate,String source,String previous)throws InterruptedException{
+        if(!SWITCH.tryAcquire())return error(Status.CONFLICT,"busy");
+        boolean locked=false;
+        try{
+            if(!(locked=SOURCE.writeLock().tryLock(1,TimeUnit.SECONDS)))return error(Status.CONFLICT,"busy");
+            if("commit".equals(action)&&(LumiBridgePause.paused()||localPlayback()||SourceManager.busy()||restoreBusy()||LumiLiveBridge.pending()||LumiRemoteParser.pending()))
+                return error(Status.CONFLICT,"busy");
+            return ok(LumiIndependentLive.confirm(token,key,action,candidate,source,previous).response());
+        }catch(InterruptedException stop){throw stop;}
+        catch(Exception|LinkageError failure){return independentLiveFailure(failure);}
+        finally{if(locked)SOURCE.writeLock().unlock();SWITCH.release();}
+    }
+    private Response independentLiveFailure(Throwable failure){
+        LumiDiagnostics.Problem problem=LumiDiagnostics.failure(failure,"plugin");LumiTrace.failure(failure);
+        JsonObject body=new JsonObject();body.addProperty("ok",false);body.addProperty("error",problem.code);problem.addTo(body);
+        Status status="busy".equals(problem.code)?Status.SERVICE_UNAVAILABLE:"live_load_timeout".equals(problem.code)?Status.REQUEST_TIMEOUT:
+            problem.code.startsWith("live_")||"drm_required".equals(problem.code)||"parser_interactive_required".equals(problem.code)||"parser_unavailable".equals(problem.code)?Status.CONFLICT:Status.INTERNAL_ERROR;
+        return reply(status,body.toString());
+    }
+    private Response independentLiveResponse(String route,String token,Map<String,String> params,String lan,String peer)throws InterruptedException{
+        boolean play=params.containsKey("channel"),playing=false,locked=false;
+        try(LumiUiBoundary.Scope ui=LumiUiBoundary.remote()){
+            if(play&&!(playing=PLAY.tryAcquire(1,TimeUnit.SECONDS)))return error(Status.SERVICE_UNAVAILABLE,"busy");
+            if(!(locked=SOURCE.readLock().tryLock(1,TimeUnit.SECONDS)))return error(Status.CONFLICT,"busy");
+            if(LumiBridgePause.paused()||localPlayback()||SourceManager.busy()||restoreBusy()||LumiLiveBridge.pending()||LumiRemoteParser.pending())return error(Status.CONFLICT,"busy");
+            String owner=LumiIndependentLive.owner(token),provided=params.get("source");
+            if(route.equals("liveConfig")&&provided==null&&LumiIndependentLive.session(owner)==null){
+                JsonObject empty=new JsonObject();empty.addProperty("sourceKind","independent_live");empty.add("bridgeCapabilities",LumiRemoteParser.capabilities());
+                for(String key:new String[]{"sites","parses","rules","lives"})empty.add(key,new JsonArray());
+                return ok(empty);
+            }
+            LumiIndependentLive.Session session=LumiIndependentLive.require(owner,provided);
+            if(route.equals("liveConfig")){
+                JsonObject manifest=session.manifest();rewriteConfig(manifest,lan,peer);bounded(manifest.toString(),MAX_JSON_BYTES);return ok(manifest);
+            }
+            String prefix=LumiIndependentLive.PREFIX+session.id+"-";
+            if(!route.startsWith(prefix)||provided==null||!provided.equals(session.id))return error(Status.CONFLICT,"live_scope_changed");
+            String id=route.substring(prefix.length());
+            JsonObject item=play?LumiLiveBridge.playIndependent(session,id,token,params):LumiLiveBridge.listIndependent(session,id,token);
+            if(ui.probe().requested())throw LumiUiBoundary.interactiveFailure();
+            if(!session.current())return error(Status.CONFLICT,"live_scope_changed");
+            item.addProperty("sourceKind","independent_live");
+            if(play){
+                LumiLiveBridge.ProxyBinding bound=LumiLiveBridge.bindingIndependent(token,session.id,id);
+                for(String k:new String[]{"url","artwork"})if(item.has(k))item.add(k,networkURL(item.get(k),lan,peer,bound));
+                for(String k:new String[]{"subs","danmaku"})for(JsonObject row:rows(item,k))
+                    if(row.has("url"))row.add("url",networkURL(row.get("url"),lan,peer,bound));
+            }else{
+                JsonArray rows=new JsonArray();rows.add(item);JsonObject wrapper=new JsonObject();wrapper.add("lives",rows);rewriteConfig(wrapper,lan,peer);
+            }
+            String encoded=item.toString();bounded(encoded,MAX_JSON_BYTES);return reply(Status.OK,encoded);
+        }catch(InterruptedException stop){throw stop;}
+        catch(Exception|LinkageError failure){return independentLiveFailure(failure);}
+        finally{if(locked)SOURCE.readLock().unlock();if(playing)PLAY.release();}
+    }
     private Response liveResponse(SourceScope scope,String route,Map<String,String> params,String lan,String peer,String token)throws InterruptedException{
         if(!"granted".equals(LumiTrust.grant(token)))return error(Status.FORBIDDEN,"subscription_grant_required");
         String prefix="s-live-v2-"+scope.id+"-",provided=params.get("source");
@@ -591,7 +717,7 @@ public final class LumiSources implements Process {
             problem.addTo(body);
             if("drm_required".equals(problem.code))body.addProperty("drmRequired",true);
             Status http="busy".equals(problem.code)?Status.SERVICE_UNAVAILABLE:"live_load_timeout".equals(problem.code)?Status.REQUEST_TIMEOUT:
-                Arrays.asList("live_scope_changed","live_plugin_unavailable","live_snapshot_expired","live_channel_unavailable","live_protocol_unsupported","live_list_too_large","drm_required","parser_interactive_required","parser_unknown","parser_unavailable").contains(problem.code)?Status.CONFLICT:Status.INTERNAL_ERROR;
+                Arrays.asList("live_scope_changed","live_plugin_unavailable","live_snapshot_expired","live_channel_unavailable","live_protocol_unsupported","live_list_too_large","live_catchup_unavailable","drm_required","parser_interactive_required","parser_unknown","parser_unavailable").contains(problem.code)?Status.CONFLICT:Status.INTERNAL_ERROR;
             return reply(http,body.toString());
         }
     }

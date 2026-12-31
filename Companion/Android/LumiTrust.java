@@ -131,6 +131,28 @@ final class LumiTrust {
         if(!LumiSignatures.verifies(key,message,signature))return null;
         issued.remove(nonce);return key;
     }
+    /** Separate exact owner/URL signature for independent live, never a VOD switch. */
+    static synchronized String signedLive(String t,String nonce,String url,String signature){
+        String id=deviceId(t);
+        if(!"granted".equals(grantForId(id))||nonce==null||!nonce.matches("[0-9a-f]{32}"))return null;
+        Map<String,Long> issued=challenges.get(id);if(issued==null)return null;
+        Long expires=issued.get(nonce);if(expires==null||expires<=SystemClock.elapsedRealtime()){issued.remove(nonce);return null;}
+        String key=keyFor(id),message="LumiBridge-live-v1\n"+id+"\n"+nonce+"\n"+enc(hash(url));
+        if(!LumiSignatures.verifies(key,message,signature))return null;
+        issued.remove(nonce);return key;
+    }
+    /** The same one-use challenge pool, separate live-transaction action domain. */
+    static synchronized String signedLiveTransaction(String t,String nonce,String action,String candidate,String source,String previous,String signature){
+        String id=deviceId(t);
+        if(!"granted".equals(grantForId(id))||nonce==null||!nonce.matches("[0-9a-f]{32}")
+                ||!Arrays.asList("commit","cancel").contains(action)||candidate==null||!candidate.matches("[0-9a-f]{32}")
+                ||source==null||!source.matches("[A-Za-z0-9_-]{43}")||previous==null||!previous.isEmpty()&&!previous.matches("[A-Za-z0-9_-]{43}"))return null;
+        Map<String,Long> issued=challenges.get(id);if(issued==null)return null;
+        Long expires=issued.get(nonce);if(expires==null||expires<=SystemClock.elapsedRealtime()){issued.remove(nonce);return null;}
+        String key=keyFor(id),message="LumiBridge-live-transaction-v1\n"+id+"\n"+nonce+"\n"+action+"\n"+candidate+"\n"+source+"\n"+previous;
+        if(!LumiSignatures.verifies(key,message,signature))return null;
+        issued.remove(nonce);return key;
+    }
     /** Separate domain and action. Nonces are one-use across switch and pin operations. */
     static synchronized String signedPin(String t,String nonce,String action,String source,String declaration,String commit,String blob,int size,String signature){
         String id=deviceId(t);

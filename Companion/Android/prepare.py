@@ -8,7 +8,7 @@ import os
 
 HERE = Path(__file__).resolve().parent
 PACKAGE = "com.fongmi.android.tv.server.process"
-NAMES = ["LumiLiveBridge","LumiUiBoundary","LumiRecoveryState","LumiRecoveryActivity","LumiMediaContract","LumiRemoteParser","LumiPlayerEvidence","LumiBridgePause","LumiSafeExitReceiver","LumiBridgeOrientation","LumiVerificationWindow","LumiGiteePins", "LumiGiteeFallback", "LumiGiteeHttp", "LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
+NAMES = ["LumiIndependentLive","LumiLiveBridge","LumiUiBoundary","LumiRecoveryState","LumiRecoveryActivity","LumiMediaContract","LumiRemoteParser","LumiPlayerEvidence","LumiBridgePause","LumiSafeExitReceiver","LumiBridgeOrientation","LumiVerificationWindow","LumiGiteePins", "LumiGiteeFallback", "LumiGiteeHttp", "LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
 
 def edit_once(text, old, new):
     if text.count(new) == 1: return text
@@ -113,6 +113,7 @@ def prepare(root, check=False):
     lv=edit_once(lv,anchor,'private void initLive(Config config, JsonObject object, boolean loadPlugin) {\n        String originalSpider = Json.safeString(object, "spider");\n        String spider = loadPlugin ? originalSpider : '+PACKAGE+'.LumiDiagnostics.sharedLiveJar(originalSpider);')
     liveSites='setLives(Json.safeListElement(object, "lives").stream().map(e -> Live.objectFrom(e, spider)).distinct().collect(Collectors.toCollection(ArrayList::new)));'
     lv=edit_once(lv,liveSites,liveSites+'\n        if (!loadPlugin && !spider.equals(originalSpider)) getLives().forEach(item -> { if (originalSpider.equals(item.getJar())) item.setJar(spider); });')
+    lv=edit_once(lv,"public List<Live> getLives() {","public boolean lumiRemoteIdle(){return !isLoading();}\n    public List<Live> getLives() {")
     planned[live]=lv
     # Preserve raw inline declaration and remote-specific privacy without changing
     # official local UI password state or persisting/serializing any password.
@@ -126,11 +127,11 @@ def prepare(root, check=False):
     liveBean=file("app/src/main/java/com/fongmi/android/tv/bean/Live.java")
     lb=liveBean.read_text()
     lb=edit_once(lb,"private List<Group> groups;",
-        "private List<Group> groups;\n    @Ignore private transient boolean lumiRawInline,lumiRawRemoteRestricted;\n    public boolean lumiInlineDeclared(){return lumiRawInline;}\n    public boolean lumiRemoteRestricted(){return lumiRawRemoteRestricted||isPass();}")
+        "private List<Group> groups;\n    @Ignore private transient boolean lumiRawInline,lumiRawRemoteRestricted;\n    @Ignore private transient volatile boolean lumiRemoteProjectionProven;\n    public boolean lumiInlineDeclared(){return lumiRawInline;}\n    public boolean lumiRemoteRestricted(){return lumiRawRemoteRestricted||isPass();}\n    public boolean lumiRemoteProjectionSafe(){return lumiRemoteProjectionProven;}\n    public void lumiRemoteProjection(boolean value){lumiRemoteProjectionProven=value;}")
     lb=edit_once(lb,"public static Live objectFrom(JsonElement element, String spider) {\n        try {",
         "public static Live objectFrom(JsonElement element, String spider) {\n        boolean lumiInline="+PACKAGE+".LumiLiveBridge.rawInline(element);\n        try {")
     lb=edit_once(lb,"Live live = App.gson().fromJson(element, Live.class);",
-        "Live live = App.gson().fromJson(element, Live.class);\n            live.lumiRawInline=lumiInline;\n            live.lumiRawRemoteRestricted="+PACKAGE+".LumiLiveBridge.rawRestricted(element,true);\n            if(lumiInline)"+PACKAGE+".LumiLiveBridge.retainRawGroups(element.getAsJsonObject().get(\"groups\"),live.getGroups());")
+        "Live live = App.gson().fromJson(element, Live.class);\n            live.lumiRawInline=lumiInline;\n            live.lumiRemoteProjectionProven=true;\n            live.lumiRawRemoteRestricted="+PACKAGE+".LumiLiveBridge.rawRestricted(element,true);\n            if(lumiInline)"+PACKAGE+".LumiLiveBridge.retainRawGroups(element.getAsJsonObject().get(\"groups\"),live.getGroups());")
     lb=edit_once(lb,"return live.trans();\n        } catch (Exception e) {\n            return new Live();",
         "return live.trans();\n        } catch (Exception e) {\n            Live failed=new Live();failed.lumiRawInline=lumiInline;failed.lumiRawRemoteRestricted=true;return failed;")
     planned[liveBean]=lb
@@ -145,10 +146,40 @@ def prepare(root, check=False):
         if(value.trim().startsWith("[")||value.trim().startsWith("{")){
             if(!Json.isArray(value))throw new IllegalArgumentException("Invalid live group array");
             json(live,value);
-        }else text(live,value);
+        }else lumiText(live,value,true);
     }
 """+marker)
+    lp=edit_once(lp,"public static void text(Live live, String text) {\n        if (!live.getGroups().isEmpty()) return;\n        if (M3U.matcher(text).find()) m3u(live, text);\n        else txt(live, text);",
+        "public static void text(Live live,String text){lumiText(live,text,false);}\n    private static void lumiText(Live live,String text,boolean remote){\n        if(!live.getGroups().isEmpty())return;\n        // A native text parser can merge stripped password-group names. Never export that model.\n        live.lumiRemoteProjection(false);\n        if(M3U.matcher(text).find())m3u(live,text,remote);else txt(live,text,remote);")
+    lp=edit_once(lp,"private static void m3u(Live live, String text) {","private static void m3u(Live live,String text,boolean remote){")
+    lp=edit_once(lp,"private static void txt(Live live, String text) {","private static void txt(Live live,String text,boolean remote){")
+    lp=edit_once(lp,"Group group = live.find(Group.create(extract(line, GROUP), live.isPass()));\n                channel = group.find(Channel.create(extract(line, NAME)));",
+        "Group wanted=Group.create(extract(line,GROUP),live.isPass());\n                Group group=remote?"+PACKAGE+".LumiLiveBridge.textGroup(live,wanted):live.find(wanted);\n                channel=remote?"+PACKAGE+".LumiLiveBridge.textChannel(group,extract(line,NAME),extract(line,TVG_ID)):group.find(Channel.create(extract(line,NAME)));")
+    lp=edit_once(lp,"Channel channel = group.find(Channel.create(split[0]));",
+        "Channel channel=remote?"+PACKAGE+".LumiLiveBridge.textChannel(group,split[0],\"\"):group.find(Channel.create(split[0]));")
+    lp=edit_once(lp,"else txt(live,text,remote);\n        apply(live);",
+        "else txt(live,text,remote);\n        apply(live);\n        if(remote)live.lumiRemoteProjection(true);")
+    lp=edit_once(lp,"private static void json(Live live, String text) {\n        live.getGroups().addAll(Group.arrayFrom(text));\n        apply(live);",
+        "private static void json(Live live, String text) {\n        live.lumiRemoteProjection(false);\n        live.getGroups().addAll(Group.arrayFrom(text));\n        apply(live);\n        live.lumiRemoteProjection(true);")
     planned[parser]=lp
+    channelBean=file("app/src/main/java/com/fongmi/android/tv/bean/Channel.java")
+    cb=channelBean.read_text()
+    cb=edit_once(cb,"public String getTvgId() {",
+        "public String lumiDeclaredTvgId(){return tvgId==null?\"\":tvgId;}\n    public String getTvgId() {")
+    planned[channelBean]=cb
+    # Match the actual official Catchup formatter/append logic, with the selected
+    # live source's actual ZoneId rather than the Android system timezone for bridge replay.
+    catchupBean=file("app/src/main/java/com/fongmi/android/tv/bean/Catchup.java")
+    cc=catchupBean.read_text()
+    cc=edit_once(cc,"public String format(String url, EpgData data) {\n        String result = getSource();",
+        "public String format(String url, EpgData data) {return lumiFormat(url,data,ZoneId.systemDefault());}\n    public String lumiFormat(String url,EpgData data,ZoneId zone){\n        String result = getSource();")
+    cc=edit_once(cc,"format(matcher.group(1), data.getStartTime(), data.getEndTime())","format(matcher.group(1), data.getStartTime(), data.getEndTime(),zone)")
+    cc=edit_once(cc,"private String formatTime(long millis, String fmt) {","private String formatTime(long millis,String fmt,ZoneId zone) {")
+    cc=edit_once(cc,"Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault())","Instant.ofEpochMilli(millis).atZone(zone)")
+    cc=edit_once(cc,"private String format(String group, long start, long end) {","private String format(String group,long start,long end,ZoneId zone) {")
+    cc=edit_once(cc,"formatTime(start, tag.substring(paren + 1))","formatTime(start, tag.substring(paren + 1),zone)")
+    cc=edit_once(cc,"formatTime(end, tag.substring(paren + 1))","formatTime(end, tag.substring(paren + 1),zone)")
+    planned[catchupBean]=cc
 
 
     # Recovery pause protects real upstream dynamic plugin entry points, including cached

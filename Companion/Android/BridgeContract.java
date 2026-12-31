@@ -136,7 +136,7 @@ public final class BridgeContract{
     private void protectedGroups(String token)throws Exception{
         String path="/lumi/"+token+"/";
         JsonObject caps=request(Method.GET,path+"config","").getAsJsonObject("bridgeCapabilities");
-        expect(caps.get("version").getAsInt()==27&&caps.get("protectedGroupFiltering").isJsonPrimitive()&&caps.get("protectedGroupFiltering").getAsBoolean(),"authenticated 27 explicitly advertises effective protectedGroupFiltering");
+        expect(caps.get("version").getAsInt()==28&&caps.get("protectedGroupFiltering").isJsonPrimitive()&&caps.get("protectedGroupFiltering").getAsBoolean(),"authenticated 28 preserves explicit effective protectedGroupFiltering");
         expect(!LumiLiveBridge.rawRestricted(liveJson("{}"),false)&&!LumiLiveBridge.rawRestricted(liveJson("{\"hidden\":false,\"pass\":\"\"}"),false),"explicit public raw group and absent flags");
         for(String raw:Arrays.asList("{\"hidden\":true}","{\"hidden\":0}","{\"hidden\":\"false\"}","{\"hidden\":null}","{\"hidden\":[]}","{\"pass\":0}","{\"pass\":false}","{\"pass\":null}","{\"pass\":{}}","{\"pass\":\"private-password\"}","null","[]"))
             expect(LumiLiveBridge.rawRestricted(liveJson(raw),false),"malformed/nonempty raw hidden/pass fails closed");
@@ -660,7 +660,7 @@ public final class BridgeContract{
         JsonObject cleaned=LumiSources.playbackHeaders(injected);expect(cleaned.entrySet().size()==1&&cleaned.get("Accept-Language").getAsString().equals("fr"),"injected oversized duplicate header inputs fail safely");
         // v24 parser manifest, quality selection, actual card metadata and explicit refusal boundaries.
         JsonObject capability=cfg.getAsJsonObject("bridgeCapabilities");
-        expect(capability.get("version").getAsInt()==27&&capability.get("protectedGroupFiltering").getAsBoolean()&&capability.get("multiQuality").getAsBoolean()&&!capability.get("webParser").getAsBoolean(),"truthful parser/media capability contract");
+        expect(capability.get("version").getAsInt()==28&&capability.get("protectedGroupFiltering").getAsBoolean()&&capability.get("multiQuality").getAsBoolean()&&!capability.get("webParser").getAsBoolean(),"truthful parser/media capability contract");
         JsonArray parsers=cfg.getAsJsonArray("parses");expect(parsers.size()==5,"all official parser types represented");
         for(JsonElement e:parsers){JsonObject parser=e.getAsJsonObject();expect(parser.get("bridgeParserId").getAsString().matches("[A-Za-z0-9_-]{43}")&&!parser.has("url")&&!parser.has("header"),"source-bound parser id without address or authentication");}
         String webParser=parsers.get(0).getAsJsonObject().get("bridgeParserId").getAsString();
@@ -936,5 +936,192 @@ public final class BridgeContract{
         LumiBridgeService.active=false;request(Method.GET,"/lumi/pair","");expect(status==403,"service stopped");
         System.out.println("PASS: "+tests+" JVM bridge assertions (private IP, pairing, 5-failure lock, identity, routes, switching, rewriting, revoke).");
     }
-    public static void main(String[] a)throws Exception{new BridgeContract().run();}
+    private String grantFor28(KeyPair key,String name)throws Exception{
+        LumiTrust.refresh();JsonObject response=request(Method.POST,"/lumi/pair",pairing(key,LumiTrust.display(),name).toString());
+        String token=response.get("token").getAsString(),owner=LumiTrust.enc(LumiTrust.hash(token));
+        expect(status==200&&LumiTrust.grantLocal(owner,rawPoint(key)),"focused explicit physical device grant");
+        return token;
+    }
+    private JsonObject signedLive28(KeyPair key,String token,String nonce,String url)throws Exception{
+        JsonObject req=new JsonObject();req.addProperty("url",url);req.addProperty("nonce",nonce);
+        req.addProperty("signature",sign(key,"LumiBridge-live-v1\n"+LumiTrust.enc(LumiTrust.hash(token))+"\n"+nonce+"\n"+LumiTrust.enc(LumiTrust.hash(url))));return req;
+    }
+    private JsonObject signedLiveAction28(KeyPair key,String token,String nonce,String action,JsonObject offer)throws Exception{
+        JsonObject req=new JsonObject();
+        String id=offer.get("candidateId").getAsString(),src=offer.get("sourceId").getAsString(),previous=offer.get("previousSourceId").getAsString();
+        req.addProperty("candidateId",id);req.addProperty("sourceId",src);req.addProperty("previousSourceId",previous);req.addProperty("nonce",nonce);
+        req.addProperty("signature",sign(key,"LumiBridge-live-transaction-v1\n"+LumiTrust.enc(LumiTrust.hash(token))+"\n"+nonce+"\n"+action+"\n"+id+"\n"+src+"\n"+previous));return req;
+    }
+    private JsonObject receipt28(String path,JsonObject offer)throws Exception{
+        params.clear();params.put("candidate",offer.get("candidateId").getAsString());
+        try{return request(Method.GET,path+"liveCandidate","");}finally{params.clear();}
+    }
+    private void nativeTextProvenance28(String token)throws Exception{
+        String path="/lumi/"+token+"/",fallback="https://fixture.invalid/native-playlist",source=LumiTrust.enc(LumiTrust.hash(VodConfig.getUrl()));
+        for(boolean reverse:new boolean[]{false,true})for(boolean sameName:new boolean[]{false,true}){
+            String open="#EXTINF:-1 group-title=\"news\",same\nhttps://fixture.invalid/public\n";
+            String restricted="#EXTINF:-1 group-title=\"news_fixture-private\","+(sameName?"same":"other")+"\nhttps://fixture.invalid/restricted\n";
+            // This reproduces the exact official native name-based group/channel merge
+            // (in independent JVM stub). The real pinned prepare verifies its marker hook.
+            Live live=new Live(true);live.overrideUrl=fallback;
+            com.fongmi.android.tv.api.parser.LiveParser.text(live,"#EXTM3U\n"+(reverse?restricted+open:open+restricted));
+            expect(live.getGroups().size()==1&&live.getGroups().get(0).getChannel().size()==(sameName?1:2)
+                &&!live.lumiRemoteProjectionSafe(),"native group merge cannot prove original raw protection, both orders/channel cases");
+            com.fongmi.android.tv.api.config.LiveConfig.fixtureLives=Collections.singletonList(live);
+            JsonObject config=request(Method.GET,path+"config","");
+            expect(status==200&&config.getAsJsonArray("lives").size()==0,"native merged group neither exports channels nor fallback nor dynamic alias");
+            String guessed=path+LumiLiveBridge.route(source,LumiLiveBridge.id(source,0,live));request(Method.GET,guessed,"");
+            expect(status==409,"pre-existing native text-derived guessed alias cannot re-enable protected channels");
+        }
+        com.fongmi.android.tv.api.config.LiveConfig.fixtureLives=null;
+    }
+    private JsonObject channelNamed(JsonArray channels,String label){
+        for(JsonElement e:channels)if(label.equals(e.getAsJsonObject().get("id").getAsString()))return e.getAsJsonObject();
+        throw new AssertionError("fixture channel missing");
+    }
+    private void focusedLive28()throws Exception{
+        Live textLive=new Live("text","https://fixture.invalid/live");
+        Group open=LumiLiveBridge.textGroup(textLive,Group.create("news",false)),locked=LumiLiveBridge.textGroup(textLive,Group.create("news_fixture-secret",false));
+        expect(textLive.getGroups().size()==2&&open!=locked&&LumiLiveBridge.publicGroup(open)&&!LumiLiveBridge.publicGroup(locked),"remote M3U cannot merge stripped protected and public group names");
+        expect(LumiLiveBridge.textGroup(textLive,Group.create("news_fixture-secret",false))==locked&&LumiLiveBridge.textGroup(textLive,Group.create("news_other-secret",false))!=locked,"protected groups only merge same actual protection state; no password exposure");
+        com.fongmi.android.tv.bean.Channel aText=LumiLiveBridge.textChannel(open,"same","provider-a"),bText=LumiLiveBridge.textChannel(open,"same","provider-b");
+        expect(aText!=bText&&LumiLiveBridge.textChannel(open,"same","provider-a")==aText,"M3U real provider ID and exact name, not equal display name, controls merging");
+        expect(LumiLiveBridge.textChannel(open,"different name","provider-a")!=aText,"duplicate provider ID with distinct name remains separate for collision detection");
+        com.fongmi.android.tv.bean.Channel txt=LumiLiveBridge.textChannel(open,"same","");txt.getUrls().add("https://fixture.invalid/line-a");txt.getUrls().add("https://fixture.invalid/line-b");
+        expect(LumiLiveBridge.textChannel(open,"same","")!=txt&&txt.getUrls().size()==2,"TXT original rows separate, same-row multiple lines retained");
+        LumiBridgeService.active=true;KeyPair k1=keyPair(),k2=keyPair();String t1=grantFor28(k1,"live-only fixture 1"),t2=grantFor28(k2,"live-only fixture 2");
+        String path="/lumi/"+t1+"/",other="/lumi/"+t2+"/",url="https://fixture.invalid/independent-live",bad="https://fixture.invalid/not-live";
+        String oldVod=VodConfig.getUrl(),oldNative=com.fongmi.android.tv.api.config.LiveConfig.getUrl(),oldHash=com.fongmi.android.tv.api.loader.BaseLoader.hash;
+        int oldChanges=SourceManager.changes,oldCalls=okhttp3.OkHttpClient.calls;
+        String guide="https://epg.invalid/epg.xml";
+        String rule="{\"type\":\"append\",\"days\":\"3\",\"source\":\"?from=${(b)yyyyMMddHHmmss}&to=${(e)yyyyMMddHHmmss}\"}";
+        String declaration="{\"lives\":[{\"name\":\"Independent fixture\",\"api\":\"csp_Fixture\",\"url\":\"https://fixture.invalid/live-input\",\"jar\":\"fixture.jar\",\"epg\":\""+guide+"\",\"timeZone\":\"Asia/Tokyo\",\"catchup\":"+rule+"}]}";
+        String a="{\"name\":\"same name\",\"tvgId\":\"station-a\",\"urls\":[\"https://media.invalid/live?line=one\",\"https://media.invalid/live?line=two\"]}";
+        String aReordered="{\"name\":\"same name\",\"tvgId\":\"station-a\",\"urls\":[\"https://media.invalid/live?line=two\",\"https://media.invalid/live?line=one\"]}";
+        String b="{\"name\":\"same name\",\"tvgId\":\"station-b\",\"urls\":[\"https://media.invalid/live-b\"]}";
+        String dup="{\"name\":\"duplicate\",\"tvgId\":\"station-dupe\",\"urls\":[\"https://media.invalid/live-dup\"]}";
+        try{
+            JsonObject pre=request(Method.GET,path+"liveConfig","");
+            expect(status==200&&"independent_live".equals(pre.get("sourceKind").getAsString())&&!pre.has("sourceId")&&pre.getAsJsonArray("lives").size()==0
+                &&pre.getAsJsonObject("bridgeCapabilities").get("independentLive").getAsBoolean()&&okhttp3.OkHttpClient.calls==oldCalls,"authenticated empty capability preflight cannot fetch");
+            okhttp3.OkHttpClient.fixtures.put(url,declaration);okhttp3.OkHttpClient.fixtures.put(bad,"{\"sites\":[{}]}");
+            String nonce=nonce(t1);
+            request(Method.POST,path+"switchLive",signed(k1,t1,nonce,url).toString());expect(status==403&&okhttp3.OkHttpClient.calls==oldCalls,"VOD domain cannot select live");
+            JsonObject signed=signedLive28(k1,t1,nonce,url);
+            request(Method.POST,other+"switchLive",signed.toString());expect(status==403,"other-owner signature rejected");
+            com.fongmi.android.tv.api.loader.BaseLoader.hash=null;
+            JsonObject unloaded=request(Method.POST,path+"switchLive",signed.toString());
+            expect(status==409&&"live_plugin_unavailable".equals(unloaded.get("error").getAsString()),"unloaded plugin cannot create candidate or replace owner session");
+            expect(!request(Method.GET,path+"liveConfig","").has("sourceId"),"initial unloaded selection creates no independent session");
+            int calls=okhttp3.OkHttpClient.calls;request(Method.POST,path+"switchLive",signed.toString());expect(status==403&&okhttp3.OkHttpClient.calls==calls,"one-use challenge replay never fetches");
+            com.fongmi.android.tv.api.loader.BaseLoader.hash=String.join("",Collections.nCopies(64,"a"));
+            JsonObject selected=request(Method.POST,path+"switchLive",signedLive28(k1,t1,nonce(t1),url).toString());
+            expect(status==200&&selected.get("state").getAsString().equals("pending")&&!selected.get("committed").getAsBoolean()&&selected.get("liveReady").getAsBoolean()&&selected.get("liveCount").getAsInt()==1&&selected.get("previousSourceId").getAsString().isEmpty(),"strict loaded dynamic independently prepared without committing");
+            String source=selected.get("sourceId").getAsString();
+            expect(source.equals(LumiIndependentLive.sourceID(url))&&"independent_live".equals(selected.get("sourceKind").getAsString())&&oldChanges==SourceManager.changes&&oldVod.equals(VodConfig.getUrl())&&oldNative.equals(com.fongmi.android.tv.api.config.LiveConfig.getUrl()),"separate scope does not activate or mutate Android native source");
+            expect("pending".equals(receipt28(path,selected).get("state").getAsString()),"pending read-only receipt");
+            receipt28(other,selected);expect(status==409,"another paired owner cannot read candidate");
+            JsonObject pendingConfig=request(Method.GET,path+"liveConfig","");
+            expect(!pendingConfig.has("sourceId")&&pendingConfig.getAsJsonArray("lives").size()==0&&pendingConfig.getAsJsonObject("bridgeCapabilities").get("liveTransactions").getAsBoolean(),"candidate does not create active session");
+            JsonObject tentative=selected.getAsJsonObject("configuration");
+            JsonObject live=tentative.getAsJsonArray("lives").get(0).getAsJsonObject();String alias=path+live.get("url").getAsString().substring(2);
+            expect(alias.contains("s-ilive-v1-"+source+"-")&&live.get("bridgeLiveAvailable").getAsBoolean()&&live.has("bridgeStableLiveId"),"separate typed alias, truthful loaded capability, durable declaration ID");
+            params.put("source",source);request(Method.GET,alias,"");expect(status==409,"uncommitted candidate alias cannot invoke plugin");params.clear();
+            request(Method.POST,other+"commitLive",signedLiveAction28(k2,t2,nonce(t2),"commit",selected).toString());expect(status==409,"cross-owner signed commit denied");
+            JsonObject confirm=signedLiveAction28(k1,t1,nonce(t1),"commit",selected);
+            request(Method.POST,path+"cancelLive",confirm.toString());expect(status==403,"commit signature cannot cancel");
+            JsonObject committed=request(Method.POST,path+"commitLive",confirm.toString());
+            expect(status==200&&committed.get("committed").getAsBoolean()&&"committed".equals(committed.get("state").getAsString())&&tentative.equals(committed.getAsJsonObject("configuration")),"exact validated configuration commits once");
+            request(Method.POST,path+"commitLive",confirm.toString());expect(status==403,"commit signature nonce replay denied");
+            JsonObject receipt=receipt28(path,selected);expect(status==200&&receipt.get("committed").getAsBoolean()&&tentative.equals(receipt.getAsJsonObject("configuration")),"lost commit response recovered by exact read-only receipt");
+            JsonObject config=request(Method.GET,path+"liveConfig","");
+            expect(status==200&&tentative.equals(config)&&config.getAsJsonArray("sites").size()==0&&config.getAsJsonArray("parses").size()==0&&config.get("sourceId").getAsString().equals(source),"independent active config exactly equals validated candidate; no VOD site/parser");
+            String aliasOther=other+alias.substring(path.length());params.put("source",source);request(Method.GET,aliasOther,"");expect(status==409,"another paired owner cannot invoke independent alias");
+            params.clear();expect(request(Method.GET,other+"liveConfig","").getAsJsonArray("lives").size()==0,"other owner still no independent selection");
+            com.github.catvod.crawler.Spider.payload="[{\"name\":\"public\",\"channel\":["+a+","+b+","+dup+","+dup+"]},{\"name\":\"hidden-fixture\",\"hidden\":true,\"channel\":["+a+"]}]";
+            params.put("source",source);JsonObject manifest=request(Method.GET,alias,"");
+            expect(status==200&&"independent_live".equals(manifest.get("sourceKind").getAsString())&&guide.equals(manifest.get("epg").getAsString())&&"Asia/Tokyo".equals(manifest.get("timeZone").getAsString())&&manifest.has("catchup"),"actual parent EPG, timezone, catchup exported without unrelated source");
+            expect(!manifest.toString().contains("hidden-fixture")&&manifest.getAsJsonArray("groups").size()==1,"independent dynamic protected groups still absent");
+            JsonArray channels=manifest.getAsJsonArray("groups").get(0).getAsJsonObject().getAsJsonArray("channels");
+            JsonObject ca=channelNamed(channels,"station-a"),cb=channelNamed(channels,"station-b"),cd=channelNamed(channels,"station-dupe");
+            String stableA=ca.get("bridgeStableChannelId").getAsString(),stableB=cb.get("bridgeStableChannelId").getAsString();
+            String priorChannel=ca.get("bridgeChannelId").getAsString();JsonObject line=ca.getAsJsonArray("bridgeLines").get(0).getAsJsonObject();
+            String stableLine=line.get("bridgeStableLineId").getAsString();
+            expect(!stableA.equals(stableB)&&!cd.has("bridgeStableChannelId")&&line.get("catchupAvailable").getAsBoolean()&&line.get("catchupDays").getAsInt()==3,"raw unique IDs not same-name guesses; collision omitted; declared per-line replay");
+            params.put("channel",priorChannel);params.put("line","0");long now=System.currentTimeMillis()/1000,start=now-7200,end=now-3600;
+            params.put("catchupStart",String.valueOf(start));params.put("catchupEnd",String.valueOf(end));
+            JsonObject replay=request(Method.GET,alias,"");
+            String wanted=java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss").format(java.time.Instant.ofEpochSecond(start).atZone(java.time.ZoneId.of("Asia/Tokyo")));
+            expect(status==200&&replay.get("catchupStart").getAsLong()==start&&replay.get("catchupEnd").getAsLong()==end&&replay.get("sourceId").getAsString().equals(source)
+               &&replay.get("url").getAsString().contains("from="+wanted)&&replay.get("url").getAsString().contains("line=one"),"actual clicked line, exact replay time and provider timezone, scoped URL");
+            params.put("catchupEnd",String.valueOf(now+10));request(Method.GET,alias,"");expect(status==409,"future replay rejected");
+            params.clear();params.put("source",source);
+            com.github.catvod.crawler.Spider.payload="[{\"name\":\"public\",\"channel\":["+b+","+aReordered+"]}]";
+            JsonObject refreshed=request(Method.GET,alias,"");JsonObject again=channelNamed(refreshed.getAsJsonArray("groups").get(0).getAsJsonObject().getAsJsonArray("channels"),"station-a");
+            expect(status==200&&stableA.equals(again.get("bridgeStableChannelId").getAsString())&&!priorChannel.equals(again.get("bridgeChannelId").getAsString())
+                &&stableLine.equals(again.getAsJsonArray("bridgeLines").get(1).getAsJsonObject().get("bridgeStableLineId").getAsString()),"true new snapshot and reordered stable line; no ordinal/same-name guessing");
+            params.put("channel",priorChannel);params.put("line","0");request(Method.GET,alias,"");expect(status==409,"prior random snapshot channel ID invalidated");
+            params.clear();JsonObject reject=request(Method.POST,path+"switchLive",signedLive28(k1,t1,nonce(t1),bad).toString());
+            expect(status==409&&"live_source_unavailable".equals(reject.get("error").getAsString()),"VOD config not accepted as independent live");
+            expect(source.equals(request(Method.GET,path+"liveConfig","").get("sourceId").getAsString()),"failed selection retains previous owner source");
+            String unavailable="https://fixture.invalid/live-unloaded";
+            okhttp3.OkHttpClient.fixtures.put(unavailable,declaration.replace("fixture.jar","unloaded-future.jar"));
+            com.fongmi.android.tv.api.loader.BaseLoader.unavailableJar="unloaded-future.jar";
+            JsonObject blocked=request(Method.POST,path+"switchLive",signedLive28(k1,t1,nonce(t1),unavailable).toString());
+            expect(status==409&&"live_plugin_unavailable".equals(blocked.get("error").getAsString())&&source.equals(request(Method.GET,path+"liveConfig","").get("sourceId").getAsString()),"candidate with no available plugin cannot replace a still usable owner session");
+            com.fongmi.android.tv.api.loader.BaseLoader.unavailableJar=null;
+            String newURL="https://fixture.invalid/next-independent-live",staticURL="https://fixture.invalid/static-only";
+            okhttp3.OkHttpClient.fixtures.put(newURL,declaration.replace("Independent fixture","Other declaration"));
+            okhttp3.OkHttpClient.fixtures.put(staticURL,"{\"lives\":[{\"name\":\"static\",\"url\":\"https://fixture.invalid/static-playlist\"}]}");
+            request(Method.POST,path+"switchLive",signedLive28(k1,t1,nonce(t1),staticURL).toString());
+            expect(status==409&&source.equals(request(Method.GET,path+"liveConfig","").get("sourceId").getAsString()),"static candidate rejected, A retained");
+            JsonObject offered=request(Method.POST,path+"switchLive",signedLive28(k1,t1,nonce(t1),newURL).toString());
+            expect(status==200&&offered.get("previousSourceId").getAsString().equals(source)&&source.equals(request(Method.GET,path+"liveConfig","").get("sourceId").getAsString()),"B prepare leaves A active before client validation");
+            JsonObject wrong=new JsonParser().parse(offered.toString()).getAsJsonObject();wrong.addProperty("previousSourceId","");
+            request(Method.POST,path+"commitLive",signedLiveAction28(k1,t1,nonce(t1),"commit",wrong).toString());
+            expect(status==409&&source.equals(request(Method.GET,path+"liveConfig","").get("sourceId").getAsString()),"wrong previous source cannot replace A");
+            JsonObject cancelled=request(Method.POST,path+"cancelLive",signedLiveAction28(k1,t1,nonce(t1),"cancel",offered).toString());
+            expect(status==200&&"cancelled".equals(cancelled.get("state").getAsString())&&source.equals(request(Method.GET,path+"liveConfig","").get("sourceId").getAsString()),"cancel preserves A");
+            request(Method.POST,path+"commitLive",signedLiveAction28(k1,t1,nonce(t1),"commit",offered).toString());expect(status==409,"cancelled candidate cannot later commit");
+            JsonObject expiring=request(Method.POST,path+"switchLive",signedLive28(k1,t1,nonce(t1),newURL).toString());
+            java.lang.reflect.Field clock=android.os.SystemClock.class.getField("offset");long oldOffset=clock.getLong(null);
+            try{clock.setLong(null,oldOffset+120001);receipt28(path,expiring);expect(status==409,"expired candidate receipt rejects");
+                request(Method.POST,path+"commitLive",signedLiveAction28(k1,t1,nonce(t1),"commit",expiring).toString());
+                expect(status==409&&source.equals(request(Method.GET,path+"liveConfig","").get("sourceId").getAsString()),"expired signed candidate cannot revoke A");}finally{clock.setLong(null,oldOffset);}
+            JsonObject unavailableOffer=request(Method.POST,path+"switchLive",signedLive28(k1,t1,nonce(t1),newURL).toString());
+            com.fongmi.android.tv.api.loader.BaseLoader.unavailableJar="fixture.jar";
+            request(Method.POST,path+"commitLive",signedLiveAction28(k1,t1,nonce(t1),"commit",unavailableOffer).toString());
+            expect(status==409&&"pending".equals(receipt28(path,unavailableOffer).get("state").getAsString()),"availability changed after candidate validation rejects commit");
+            com.fongmi.android.tv.api.loader.BaseLoader.unavailableJar=null;
+            expect(source.equals(request(Method.GET,path+"liveConfig","").get("sourceId").getAsString()),"failed commit retains A");
+            String nativeURL="https://fixture.invalid/explicit-native-live";
+            com.fongmi.android.tv.api.config.LiveConfig.override=nativeURL;
+            com.fongmi.android.tv.api.config.LiveConfig.fixtureLives=Arrays.asList(new Live(true));
+            int beforeNative=okhttp3.OkHttpClient.calls;
+            okhttp3.OkHttpClient.fixtures.put(nativeURL,declaration);
+            JsonObject nativeSelected=request(Method.POST,other+"switchLive",signedLive28(k2,t2,nonce(t2),nativeURL).toString());
+            expect(status==200&&nativeSelected.get("liveReady").getAsBoolean()&&!nativeSelected.get("committed").getAsBoolean()&&okhttp3.OkHttpClient.calls==beforeNative+1&&oldVod.equals(VodConfig.getUrl()),"explicit exact URL re-fetched and independently raw parsed; never copies already merged native objects");
+            JsonObject nativeCommitted=request(Method.POST,other+"commitLive",signedLiveAction28(k2,t2,nonce(t2),"commit",nativeSelected).toString());
+            expect(status==200&&nativeCommitted.get("committed").getAsBoolean(),"other owner's candidate committed independently");
+            expect(source.equals(request(Method.GET,path+"liveConfig","").get("sourceId").getAsString()),"other owner commit does not replace A");
+            params.clear();com.fongmi.android.tv.api.config.LiveConfig.override=null;com.fongmi.android.tv.api.config.LiveConfig.fixtureLives=null;
+            nativeTextProvenance28(t1);
+            // One more real commit verifies that A remains until valid signed acknowledgement, then only A is removed.
+            JsonObject finalOffer=request(Method.POST,path+"switchLive",signedLive28(k1,t1,nonce(t1),newURL).toString());
+            expect(status==200&&source.equals(request(Method.GET,path+"liveConfig","").get("sourceId").getAsString()),"final offer still leaves A active");
+            JsonObject replacement=request(Method.POST,path+"commitLive",signedLiveAction28(k1,t1,nonce(t1),"commit",finalOffer).toString());
+            expect(status==200&&replacement.get("committed").getAsBoolean()&&LumiIndependentLive.sourceID(newURL).equals(request(Method.GET,path+"liveConfig","").get("sourceId").getAsString()),"B committed only after actual signed second phase");
+            params.put("source",source);request(Method.GET,alias,"");expect(status==409,"committed B invalidates A aliases only");params.clear();
+            expect(nativeCommitted.get("sourceId").equals(request(Method.GET,other+"liveConfig","").get("sourceId")),"B commit leaves other owner intact");
+            headers.put("Origin","null");request(Method.GET,path+"liveConfig","");expect(status==403,"Origin still rejected for independent route");headers.clear();
+            expect(!LumiLiveBridge.sameMediaOrigin("https://media.invalid/x","https://other.invalid/y")&&!LumiLiveBridge.sameMediaOrigin("https://media.invalid/x","http://media.invalid/x"),"replay output cannot change origin");
+            protectedGroups(t1); // Re-check all Build27 protected/inline safety paths in the new capability.
+        }finally{
+            params.clear();headers.clear();okhttp3.OkHttpClient.fixtures.clear();LumiTrust.revoke(null);
+            com.fongmi.android.tv.api.config.LiveConfig.override=null;com.fongmi.android.tv.api.config.LiveConfig.fixtureLives=null;com.fongmi.android.tv.api.loader.BaseLoader.unavailableJar=null;
+            com.fongmi.android.tv.api.loader.BaseLoader.hash=oldHash;com.github.catvod.crawler.Spider.payload="# synthetic";
+        }
+        System.out.println("PASS: "+tests+" focused live28 JVM assertions.");
+    }
+    public static void main(String[] a)throws Exception{if(a.length>0&&"live28".equals(a[0]))new BridgeContract().focusedLive28();else{new BridgeContract().run();new BridgeContract().focusedLive28();}}
 }

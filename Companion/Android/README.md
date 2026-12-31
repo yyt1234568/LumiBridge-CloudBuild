@@ -1,4 +1,4 @@
-# LumiBridge 0.7.2（Build 27）：安卓电视解析节点
+# LumiBridge 0.7.3（Build 28）：安卓电视解析节点
 
 本目录是 [LuckyWDGS/YingShiCang](https://github.com/LuckyWDGS/YingShiCang) 的 **独立 TV 安装包源码补丁**，不是原版 APK 自带的服务。包名 `com.lumi.bridge.tv`，Java 命名空间保持上游兼容。不会覆盖原影视仓，不需要 Google 服务、root 或实体 Apple TV。针对可安装兼容 Android APK 的 ARM 电视或电视盒子；电视品牌名称本身不代表其系统开放 APK 或一定允许后台运行。
 
@@ -171,3 +171,9 @@ JSON 中包含回环 URL 的字段统一把本机 `127.0.0.1` / `localhost` 的�
 - 固定上游 Group/Live JSON 在 Gson 投影前保留原始 hidden/pass 和显式 groups 声明的远端限制布尔状态，不修改或导出密码。hidden 只接受真正布尔 false，group pass 只接受空字符串为公开；畸形、数值、null 或不匹配保守拒绝。
 - 已声明或已加载的内联分组经保护过滤后，只导出公开组，不回退原直播地址或动态别名；完全过滤、畸形源不出现在可请求列表。纯合法 HTTP(S) 地址的公开源保持原行为。动态插件 JSON 同样执行保护判断，刷新撤销该配对设备/源/声明旧频道快照与已签发媒体授权；不影响其它配对或本机原始数据。
 - 未获得密码组、DRM、交互或未知插件权限不绕过；在原生安卓端使用合法用户交互。Build 27 仍需独立实体设备验证。
+
+### 0.7.3 (Build 28): independent live, persistent safe identity and selected-line catchup
+
+- Explicit paired signed switchLive/liveConfig, separate owner-scoped temporary source state without VOD or native live configuration mutation. Empty capability preflight is local only. Bounded strict TLS source retrieval, no redirects/recursive source loading; official decoding and live model/parser used. Independent live always reparses only the explicitly signed raw source; never exports already merged native text groups. A previously loaded verified plugin is necessary for dynamic bridge selection; never download unknown plugins automatically. Static sources remain native tvOS sources. The signed switchLive call only prepares a 120-second candidate; a separate one-use signed commitLive atomically replaces only that owner’s previous exact session after the client validates the full dynamic manifest. cancelLive and authenticated liveCandidate receipts preserve the previous selection on failure, cancellation or expiration; a lost commit response can be recovered by the read-only receipt. Native text parsing remains unchanged but has no safe remote projection provenance; even empty/merged native text groups have no fallback or dynamic alias. Raw JSON and bounded remote parsing retain original protection metadata.
+- Snapshot channel IDs remain ephemeral. Stable SHA-256 identities use unique real provider tvgId (not a derived name) or exact opaque line URL sets, plus exact line identity; collisions are not rebound or guessed. Parent EPG/time zone and actual catchup rules are retained.
+- Explicit selected channel/line and completed programme start/end only: original official format semantics in actual live source time zone, bounded declared replay days (otherwise a conservative server-side one day), same-origin public HTTP(S), no arbitrary regex/URL/DRM/auth bypass. Provider replay success and physical hardware require independent testing.

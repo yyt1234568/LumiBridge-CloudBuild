@@ -13,7 +13,7 @@ def write(base,key,code):
     p=base/(key.replace(".","/")+".java");p.parent.mkdir(parents=True,exist_ok=True);p.write_text("package "+key.rsplit(".",1)[0]+";\n"+code);return str(p)
 def jar_arg(a,var,defaults):return first([a,os.environ.get(var)]+list(defaults),var)
 def main():
-    ap=argparse.ArgumentParser();ap.add_argument("--gson");ap.add_argument("--nano");ap.add_argument("--android");ap.add_argument("--jdk");a=ap.parse_args()
+    ap=argparse.ArgumentParser();ap.add_argument("--gson");ap.add_argument("--nano");ap.add_argument("--android");ap.add_argument("--jdk");ap.add_argument("--focused-live28",action="store_true");a=ap.parse_args()
     home=Path.home();sdk=Path(os.getenv("ANDROID_HOME",os.getenv("ANDROID_SDK_ROOT",str(home/"Library/Android/sdk"))))
     candidates=[a.jdk,os.getenv("JAVA_HOME"),"/Library/Java/JavaVirtualMachines/jdk-17.jdk/Contents/Home"]
     if shutil.which("javac"):candidates.append(str(Path(shutil.which("javac")).resolve().parent.parent))
@@ -58,7 +58,15 @@ public List<Danmaku> getDanmaku(){return commentOverrides!=null?commentOverrides
         stubs["org.json.JSONObject"]='public class JSONObject{String value;public JSONObject(String x){value=x;}public String toString(){return value;}}'
         stubs[TV+"bean.Flag"]='import java.util.*;public class Flag{String flag,show;List<Episode> episodes;public Flag(String f,String n,List<Episode> e){flag=f;show=n;episodes=e;}public String getFlag(){return flag;}public String getShow(){return show;}public List<Episode> getEpisodes(){return episodes;}}'
         stubs[TV+"bean.Episode"]='public class Episode{String name,desc,url;public Episode(String n,String u){this(n,"",u);}public Episode(String n,String d,String u){name=n;desc=d;url=u;}public String getName(){return name;}public String getDesc(){return desc==null?"":desc;}public String getUrl(){return url;}}'
-        for cname in ["Config","Catchup"]:stubs[TV+"bean."+cname]="public class "+cname+"{}"
+        stubs[TV+"bean.Config"]="public class Config{}"
+        stubs[TV+"bean.EpgData"]='public class EpgData{long start,end;public void setStartTime(long v){start=v;}public void setEndTime(long v){end=v;}public long getStartTime(){return start;}public long getEndTime(){return end;}}'
+        stubs[TV+"bean.Catchup"]=r'''import java.time.*;import java.time.format.*;public class Catchup{
+public String type="",days="",regex="",replace="",source="";
+public static Catchup PLTV(){Catchup c=new Catchup();c.type="append";c.days="7";c.regex="/PLTV/";c.replace="/PLTV/,/TVOD/";c.source="?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}";return c;}
+public String getType(){return type;}public String getDays(){return days;}public String getRegex(){return regex;}public String getReplace(){return replace;}public String getSource(){return source;}public boolean isEmpty(){return source.isEmpty();}
+public String lumiFormat(String url,EpgData d,ZoneId zone){String s=source.replace("{utc:}",String.valueOf(d.start/1000)).replace("{utcend:}",String.valueOf(d.end/1000));java.util.regex.Matcher m=java.util.regex.Pattern.compile("\\$?\\{(.*?)\\}").matcher(s);while(m.find()){String t=m.group(1);if(t.startsWith("(b)")||t.startsWith("(e)")){long n=t.startsWith("(b)")?d.start:d.end;String f=t.substring(3);s=s.replace(m.group(),f.equals("timestamp")?String.valueOf(n/1000):DateTimeFormatter.ofPattern(f).format(Instant.ofEpochMilli(n).atZone(zone)));}}if(type.equals("default"))return s;if(!replace.isEmpty()){String[] p=replace.split(",",2);url=url.replaceAll(p[0],p[1]);}return url+(url.contains("?")?s.replace("?","&"):s);}
+}'''
+        stubs[TV+"api.Decoder"]='public class Decoder{public static String decodeConfig(String url,String raw){return raw;}}'
         stubs[TV+"bean.Danmaku"]='public class Danmaku{String name,url;public Danmaku(String n,String u){name=n;url=u;}public String getName(){return name;}public String getUrl(){return url;}public boolean isNamed(){return !name.contains("://");}}'
         stubs[TV+"bean.Rule"]='import java.util.*;public class Rule{public String getName(){return "ad";}'+''.join('public List<String> get'+x+'(){return Collections.emptyList();}' for x in ['Hosts','Regex','Exclude','Script'])+'}'
         stubs[TV+"bean.Parse"]=r'''import java.util.*;public class Parse{
@@ -68,7 +76,7 @@ public String getName(){return name;}public String getUrl(){return url;}public I
 public String extUrl(){return url;}public HashMap<String,String> mixMap(){HashMap<String,String> m=new HashMap<>();m.put("url",url);return m;}
 public static class Ext{public List<String> flags=new ArrayList<>();public Map<String,String> header=new LinkedHashMap<>();public List<String> getFlag(){return flags;}}}'''
         stubs[TV+"bean.Live"]=r'''import java.util.*;public class Live{
-public boolean dynamic,pass;public transient boolean rawInline,rawRestricted;public String overrideUrl,overrideName;public List<Group> groups=new ArrayList<>();public Live(){this(false);}public Live(boolean d){dynamic=d;if(!dynamic)groups.addAll(Arrays.asList(new Group(false),new Group(true),new Group(false,true)));}
+public boolean dynamic,pass;public transient boolean rawInline,rawRestricted,projectionProven=true;public String overrideUrl,overrideName,overrideEpg,overrideZone,overrideJar;public Catchup rule=new Catchup();public List<Group> groups=new ArrayList<>();public Live(){this(false);}public Live(String n,String u){this(false);groups.clear();overrideName=n;overrideUrl=u;}public Live(boolean d){dynamic=d;if(!dynamic)groups.addAll(Arrays.asList(new Group(false),new Group(true),new Group(false,true)));}
 public static Live objectFrom(com.google.gson.JsonElement data,String jar){
  boolean inline=com.fongmi.android.tv.server.process.LumiLiveBridge.rawInline(data);
  try{
@@ -76,18 +84,23 @@ public static Live objectFrom(com.google.gson.JsonElement data,String jar){
   boolean d=row.has("dynamic")?row.get("dynamic").getAsBoolean():row.has("api")&&!row.get("api").getAsString().isEmpty();
   Live live=new Live(d);live.groups.clear();live.rawInline=inline;live.rawRestricted=com.fongmi.android.tv.server.process.LumiLiveBridge.rawRestricted(data,true);
   if(row.has("url"))live.overrideUrl=row.get("url").getAsString();else if(row.has("overrideUrl"))live.overrideUrl=row.get("overrideUrl").getAsString();
-  if(row.has("name"))live.overrideName=row.get("name").getAsString();
+  if(row.has("name"))live.overrideName=row.get("name").getAsString();else if(row.has("overrideName"))live.overrideName=row.get("overrideName").getAsString();
+  if(row.has("jar"))live.overrideJar=row.get("jar").getAsString();else if(row.has("overrideJar"))live.overrideJar=row.get("overrideJar").getAsString();
+  if(row.has("epg"))live.overrideEpg=row.get("epg").getAsString();else if(row.has("overrideEpg"))live.overrideEpg=row.get("overrideEpg").getAsString();
+  if(row.has("timeZone"))live.overrideZone=row.get("timeZone").getAsString();else if(row.has("overrideZone"))live.overrideZone=row.get("overrideZone").getAsString();
+  if(row.has("catchup"))live.rule=new com.google.gson.Gson().fromJson(row.get("catchup"),Catchup.class);else if(row.has("rule"))live.rule=new com.google.gson.Gson().fromJson(row.get("rule"),Catchup.class);
   if(row.has("groups")&&!row.get("groups").isJsonNull())live.groups=Group.arrayFrom(row.get("groups").toString());
   if(inline)com.fongmi.android.tv.server.process.LumiLiveBridge.retainRawGroups(row.get("groups"),live.groups);
   return live;
  }catch(RuntimeException failed){Live live=new Live(false);live.groups.clear();live.rawInline=inline;live.rawRestricted=true;return live;}
 }
-public boolean lumiInlineDeclared(){return rawInline;}public boolean lumiRemoteRestricted(){return rawRestricted||isPass();}
-public String getName(){return overrideName!=null?overrideName:dynamic?"动态直播":"公开直播";}public String getUrl(){return overrideUrl!=null?overrideUrl:dynamic?"https://fixture.invalid/live-input":"";}public String getApi(){return dynamic?"csp_LiveFixture":"";}public String getExt(){return dynamic?"private-fixture-ext":"";}public String getJar(){return dynamic?"fixture.jar":"";}public String getUa(){return "";}public String getReferer(){return "";}public String getOrigin(){return "";}public String getEpg(){return "";}public String getTimeZone(){return "Asia/Shanghai";}
-public Map<String,String> getHeader(){return null;}public Catchup getCatchup(){return null;}public List<Group> getGroups(){return groups;}public boolean isPass(){return pass;}public void setPass(boolean b){pass=b;}
+public boolean lumiInlineDeclared(){return rawInline;}public boolean lumiRemoteRestricted(){return rawRestricted||isPass();}public boolean lumiRemoteProjectionSafe(){return projectionProven;}public void lumiRemoteProjection(boolean b){projectionProven=b;}
+public String getName(){return overrideName!=null?overrideName:dynamic?"动态直播":"公开直播";}public String getUrl(){return overrideUrl!=null?overrideUrl:dynamic?"https://fixture.invalid/live-input":"";}public String getApi(){return dynamic?"csp_LiveFixture":"";}public String getExt(){return dynamic?"private-fixture-ext":"";}public String getJar(){return overrideJar==null?(dynamic?"fixture.jar":""):overrideJar;}public String getUa(){return "";}public String getReferer(){return "";}public String getOrigin(){return "";}public String getEpg(){return overrideEpg==null?"":overrideEpg;}public String getTimeZone(){return overrideZone==null?"Asia/Shanghai":overrideZone;}public java.time.ZoneId getZoneId(){return java.time.ZoneId.of(getTimeZone());}
+public Map<String,String> getHeader(){return null;}public Catchup getCatchup(){return rule;}public List<Group> getGroups(){return groups;}public boolean isPass(){return pass;}public void setPass(boolean b){pass=b;}
 }'''
         stubs[TV+"bean.Group"]=r'''import java.util.*;public class Group{
-boolean locked,keep;transient boolean rawRestricted;List<Channel> channels;String name="local";
+boolean locked,keep;transient boolean rawRestricted;List<Channel> channels;String name="local",password="protected";
+public static Group create(String name,boolean pass){String[] pieces=name.split("_",2);Group group=new Group(!pass&&pieces.length>1,false,new ArrayList<>());group.name=pieces[0];if(pieces.length>1)group.password=pieces[1];return group;}
 public Group(boolean b){this(b,false);}public Group(boolean b,boolean k){this(b,k,Collections.singletonList(new Channel()));}
 public Group(boolean b,boolean k,List<Channel> c){locked=b;keep=k;channels=c;}
 public boolean isKeep(){return keep;}public boolean isHidden(){return locked;}
@@ -100,29 +113,53 @@ public static List<Group> arrayFrom(String text){
   com.google.gson.JsonElement pass=o.get("pass");boolean locked=pass!=null&&pass.isJsonPrimitive()&&!pass.getAsString().isEmpty();
   Group group=new Group(locked,false,new ArrayList<>());
   if(o.has("name"))group.name=o.get("name").getAsString();
-  if(o.has("channel")&&!o.get("channel").isJsonNull())for(com.google.gson.JsonElement c:o.getAsJsonArray("channel"))if(c.isJsonObject())group.channels.add(new Channel());
+  if(o.has("channel")&&!o.get("channel").isJsonNull())for(com.google.gson.JsonElement c:o.getAsJsonArray("channel"))if(c.isJsonObject()){
+    Channel ch=new Channel();com.google.gson.JsonObject v=c.getAsJsonObject();
+    if(v.has("tvgId"))ch.rawId=v.get("tvgId").getAsString();
+    if(v.has("name"))ch.name=v.get("name").getAsString();
+    if(v.has("epg"))ch.epg=v.get("epg").getAsString();
+    if(v.has("catchup"))ch.rule=new com.google.gson.Gson().fromJson(v.get("catchup"),Catchup.class);
+    if(v.has("urls")){ch.urls=new ArrayList<>();for(com.google.gson.JsonElement u:v.getAsJsonArray("urls"))ch.urls.add(u.getAsString());}
+    group.channels.add(ch);
+  }
   out.add(group);
  }
  com.fongmi.android.tv.server.process.LumiLiveBridge.retainRawGroups(text,out);return out;
 }
-public List<Channel> getChannel(){return channels;}public String getName(){return name;}public String getPass(){return locked?"protected":"";}
+public List<Channel> getChannel(){return channels;}public String getName(){return name;}public String getPass(){return locked?password:"";}
 }'''
         stubs[TV+"bean.Channel"]=r'''import java.util.*;public class Channel{
-public boolean dynamic,drm,interactive;public int index;
-public Channel(){this(false,false,false);}public Channel(boolean d,boolean p,boolean i){dynamic=d;drm=p;interactive=i;}
-public static Channel create(Channel c){return new Channel(c.dynamic,c.drm,c.interactive);}
-public String getName(){return drm?"DRM fixture":interactive?"互动 fixture":"fixture";}
-public String getNumber(){return "001";}public String getFormat(){return "application/x-mpegURL";}public Integer getParse(){return 0;}public String getClick(){return interactive?"private action":"";}
-public Drm getDrm(){return drm?new Drm():null;}public String getTvgId(){return "fixture";}public String getTvgName(){return "fixture";}public String getLogo(){return "fixture";}public String getEpg(){return "fixture";}public String getUa(){return "fixture";}public String getOrigin(){return "fixture";}public String getReferer(){return "fixture";}
-public Map<String,String> getHeader(){return null;}public Catchup getCatchup(){return null;}
-public List<String> getUrls(){return dynamic?Arrays.asList("https://media.invalid/live0.m3u8","http://127.0.0.1:9978/proxy?file=scoped-live"):Collections.singletonList("https://media.example/own.m3u8");}
-public String getCurrent(){return getUrls().get(index);}public void setIndex(int i){index=i;}
+public boolean dynamic,drm,interactive;public int index;public String rawId="",name="fixture channel",epg="";public Catchup rule=new Catchup();public List<String> urls;
+public Channel(){this(false,false,false);}public Channel(boolean d,boolean p,boolean i){dynamic=d;drm=p;interactive=i;urls=d?new ArrayList<>(Arrays.asList("https://media.invalid/live0.m3u8","http://127.0.0.1:9978/proxy?file=scoped-live")):new ArrayList<>(Collections.singletonList("https://media.example/own.m3u8"));}
+public static Channel create(String n){Channel c=new Channel();c.name=n;c.urls.clear();return c;}public void setTvgId(String id){rawId=id;}
+public static Channel create(Channel o){Channel c=new Channel(o.dynamic,o.drm,o.interactive);c.index=o.index;c.rawId=o.rawId;c.name=o.name;c.epg=o.epg;c.rule=o.rule;c.urls=new ArrayList<>(o.urls);return c;}
+public String getName(){return name;}public String getNumber(){return "1";}public String getFormat(){return "application/x-mpegURL";}public Integer getParse(){return 0;}public String getClick(){return interactive?"private action":"";}
+public Drm getDrm(){return drm?new Drm():null;}public String lumiDeclaredTvgId(){return rawId;}public String getTvgId(){return rawId.isEmpty()?getTvgName():rawId;}public String getTvgName(){return name;}public String getLogo(){return "fixture";}public String getEpg(){return epg;}public String getUa(){return "fixture";}public String getOrigin(){return "fixture";}public String getReferer(){return "fixture";}
+public Map<String,String> getHeader(){return null;}public Catchup getCatchup(){return rule;}
+public List<String> getUrls(){return urls;}public void setUrls(List<String> value){urls=value;}
+public String getCurrent(){return urls.get(index);}public void setIndex(int i){index=i;}public String getLine(){return "线路 "+(index+1);}
 }'''
         stubs[TV+"api.config.VodConfig"]='''import java.util.*;import com.fongmi.android.tv.bean.*;public class VodConfig{static VodConfig v=new VodConfig();public static VodConfig get(){return v;}public static boolean empty=false;public static int restores;public static long revision=0;public static long getDiscoveryRevision(){return revision;}public static String url="https://fixtures.example/one";public VodConfig init(){return this;}public VodConfig preferSaved(){return this;}public void load(com.fongmi.android.tv.impl.Callback c){restores++;empty=false;c.success();}public static String getUrl(){return url;}public List<Site> getSites(){return empty?Collections.emptyList():Arrays.asList(null,new Site());}public static List<String> flags=new ArrayList<>();public static List<Parse> parsers=new ArrayList<>(Arrays.asList(new Parse(0,"网页解析","https://web.invalid/?url="),new Parse(1,"JSON解析","https://parser.invalid/jx?url="),new Parse(2,"扩展解析","Fixture"),new Parse(3,"混合解析","Fixture"),new Parse(4,"神解析","")));public List<Parse> getParses(){return parsers;}public List<Parse> getParses(int type,String flag){List<Parse> result=new ArrayList<>();for(Parse p:parsers)if(p.getType()==type)result.add(p);return result;}public List<Rule> getRules(){return Collections.emptyList();}}'''
-        stubs[TV+"api.loader.BaseLoader"]=r'''import java.util.*;public class BaseLoader{public static String hash,lastJar,lastParser,lastFlag;public static int liveProxyCalls;public Object[] lumiLiveProxyFor(String name,String api,String ext,String jar,Map<String,String> params){lastJar=jar;liveProxyCalls++;return new Object[]{"fixture-live-proxy"};}static final BaseLoader b=new BaseLoader();public static BaseLoader get(){return b;}public String loadedHash(String j){return hash;}public com.github.catvod.crawler.Spider lumiLoadedLiveSpider(String name,String api,String ext,String jar){lastJar=jar;if(hash==null)throw new AssertionError("unloaded");return new com.github.catvod.crawler.Spider();}public org.json.JSONObject lumiJsonExtFor(String jar,String parser,LinkedHashMap<String,String> jxs,String web){lastJar=jar;lastParser=parser;return new org.json.JSONObject("{\"url\":\"https://media.invalid/parser.mp4\",\"danmaku\":[{\"name\":\"parser candidate\",\"url\":\"https://comments.invalid/c\"},{\"name\":\"duplicate\",\"url\":\"https://comments.invalid/a\"},{\"name\":\"private\",\"url\":\"http://127.0.0.1/proxy\"}]}");}public org.json.JSONObject lumiJsonExtMixFor(String jar,String flag,String parser,String name,LinkedHashMap<String,HashMap<String,String>> jxs,String web){lastJar=jar;lastParser=parser;lastFlag=flag;return new org.json.JSONObject("{\"url\":\"https://media.invalid/mix.mp4\"}");}}'''
-        stubs[TV+"api.config.LiveConfig"]=r'''import java.util.*;import com.fongmi.android.tv.bean.Live;public class LiveConfig{public static String override;public static boolean dynamic;public static List<Live> fixtureLives;public static LiveConfig get(){return new LiveConfig();}public static String getUrl(){return override==null?VodConfig.getUrl():override;}public List<Live> getLives(){return fixtureLives!=null?fixtureLives:dynamic?Arrays.asList(new Live(),new Live(true)):Collections.singletonList(new Live());}}'''
+        stubs[TV+"api.loader.BaseLoader"]=r'''import java.util.*;public class BaseLoader{public static String hash,lastJar,lastParser,lastFlag,unavailableJar;public static int liveProxyCalls;public Object[] lumiLiveProxyFor(String name,String api,String ext,String jar,Map<String,String> params){lastJar=jar;liveProxyCalls++;return new Object[]{"fixture-live-proxy"};}static final BaseLoader b=new BaseLoader();public static BaseLoader get(){return b;}public String loadedHash(String j){return j.equals(unavailableJar)?null:hash;}public com.github.catvod.crawler.Spider lumiLoadedLiveSpider(String name,String api,String ext,String jar){lastJar=jar;if(hash==null)throw new AssertionError("unloaded");return new com.github.catvod.crawler.Spider();}public org.json.JSONObject lumiJsonExtFor(String jar,String parser,LinkedHashMap<String,String> jxs,String web){lastJar=jar;lastParser=parser;return new org.json.JSONObject("{\"url\":\"https://media.invalid/parser.mp4\",\"danmaku\":[{\"name\":\"parser candidate\",\"url\":\"https://comments.invalid/c\"},{\"name\":\"duplicate\",\"url\":\"https://comments.invalid/a\"},{\"name\":\"private\",\"url\":\"http://127.0.0.1/proxy\"}]}");}public org.json.JSONObject lumiJsonExtMixFor(String jar,String flag,String parser,String name,LinkedHashMap<String,HashMap<String,String>> jxs,String web){lastJar=jar;lastParser=parser;lastFlag=flag;return new org.json.JSONObject("{\"url\":\"https://media.invalid/mix.mp4\"}");}}'''
+        stubs[TV+"api.config.LiveConfig"]=r'''import java.util.*;import com.fongmi.android.tv.bean.Live;public class LiveConfig{public static String override;public static boolean dynamic;public static List<Live> fixtureLives;static final LiveConfig instance=new LiveConfig();public static LiveConfig get(){return instance;}public int getLoad(){return 1;}public boolean lumiRemoteIdle(){return true;}public static String getUrl(){return override==null?VodConfig.getUrl():override;}public List<Live> getLives(){return fixtureLives!=null?fixtureLives:dynamic?Arrays.asList(new Live(),new Live(true)):Collections.singletonList(new Live());}}'''
         stubs["com.github.catvod.crawler.Spider"]='public class Spider{public static String lastLive,payload="# synthetic";public String liveContent(String url){lastLive=url;return payload;}}'
-        stubs[TV+"api.parser.LiveParser"]='import java.util.*;import com.fongmi.android.tv.bean.*;public class LiveParser{public static void lumiBoundedText(Live live,String txt)throws Exception{com.fongmi.android.tv.server.process.LumiLiveBridge.checkText(txt);if(txt.trim().startsWith("[")||txt.trim().startsWith("{")){live.getGroups().addAll(Group.arrayFrom(txt));return;}live.getGroups().add(new Group(false,false,Arrays.asList(new Channel(true,false,false),new Channel(true,true,false),new Channel(true,false,true))));live.getGroups().add(new Group(true));live.getGroups().add(new Group(false,true));}}'
+        stubs[TV+"api.parser.LiveParser"]=r'''import java.util.*;import com.fongmi.android.tv.bean.*;public class LiveParser{
+public static void lumiBoundedText(Live live,String txt)throws Exception{com.fongmi.android.tv.server.process.LumiLiveBridge.checkText(txt);live.lumiRemoteProjection(false);if(txt.trim().startsWith("[")||txt.trim().startsWith("{")){live.getGroups().addAll(Group.arrayFrom(txt));for(Group g:live.getGroups())if(g!=null)for(Channel c:g.getChannel())if(c.rule.isEmpty())c.rule=live.rule;live.lumiRemoteProjection(true);return;}live.getGroups().add(new Group(false,false,Arrays.asList(new Channel(true,false,false),new Channel(true,true,false),new Channel(true,false,true))));live.getGroups().add(new Group(true));live.getGroups().add(new Group(false,true));live.lumiRemoteProjection(true);}
+public static void text(Live live,String txt){
+ if(!live.getGroups().isEmpty())return;live.lumiRemoteProjection(false);Channel channel=null;
+ for(String line:txt.split("\n")){
+  if(line.startsWith("#EXTINF:")){
+   int i=line.indexOf("group-title=\"");if(i<0)continue;int begin=i+13,end=line.indexOf('"',begin);String groupName=line.substring(begin,end);
+   Group wanted=Group.create(groupName,live.isPass()),group=null;
+   for(Group g:live.getGroups())if(g.getName().equals(wanted.getName())){group=g;break;}
+   if(group==null){group=wanted;live.getGroups().add(group);}
+   String name=line.substring(line.lastIndexOf(',')+1);channel=null;
+   for(Channel c:group.getChannel())if(c.getName().equals(name)){channel=c;break;}
+   if(channel==null){channel=Channel.create(name);group.getChannel().add(channel);}
+  }else if(!line.startsWith("#")&&channel!=null&&line.contains("://"))channel.getUrls().add(line);
+ }
+}
+}'''
         stubs[TV+"api.LiveApi"]='import java.util.*;import com.fongmi.android.tv.bean.*;public class LiveApi{public static int lastLine=-1;public static Result getUrl(Channel ch){lastLine=ch.index;Result r=new Result("{}");r.url.values=new ArrayList<>();r.url.values.add(new Value("line",ch.getCurrent()));return r;}}'
         stubs[TV+"source.SourceManager"]='''import com.fongmi.android.tv.bean.Config;import com.fongmi.android.tv.impl.Callback;public class SourceManager {public static int changes=0,reloads=0;public static boolean failReload;public static String lastSavedURL;public static boolean busy(){return false;}public static Config save(String name,String url){lastSavedURL=url;return new Config();}public static void reload(Config conf,Callback c){reloads++;if(failReload){c.error("fixture-failed");return;}activate(conf,c);}public static void activate(Config conf,Callback c){if(!Boolean.TRUE.equals(com.fongmi.android.tv.App.onMain.get()))throw new AssertionError("not main");changes++;com.fongmi.android.tv.server.process.LumiTrace.associate(com.fongmi.android.tv.api.config.VodConfig.get());c.start();
 try(com.fongmi.android.tv.server.process.LumiTrace.Scope sc=com.fongmi.android.tv.server.process.LumiTrace.config(com.fongmi.android.tv.api.config.VodConfig.get())){
@@ -169,13 +206,13 @@ public static Result searchContent(Site s,String term,boolean quick,String page)
         # No test may perform a real HTTP call. The independent APK build compiles actual OkHttp.
         stubs["okhttp3.Authenticator"]='public interface Authenticator {Authenticator NONE=new Authenticator(){};}'
         stubs["okhttp3.CookieJar"]='public interface CookieJar {CookieJar NO_COOKIES=new CookieJar(){};}'
-        stubs["okhttp3.Request"]='public class Request {public static class Builder{public Builder url(String u){return this;}public Builder header(String k,String v){return this;}public Builder get(){return this;}public Request build(){return new Request();}}}'
-        stubs["okhttp3.ResponseBody"]='public class ResponseBody{public long contentLength(){return 0;}public java.io.InputStream byteStream(){throw new AssertionError("network disabled");}}'
-        stubs["okhttp3.Response"]='public class Response implements java.io.Closeable{public int code(){return 200;}public ResponseBody body(){throw new AssertionError("network disabled");}public void close(){}}'
+        stubs["okhttp3.Request"]='public class Request {final String url;Request(String u){url=u;}public static class Builder{String u;public Builder url(String u){this.u=u;return this;}public Builder header(String k,String v){return this;}public Builder get(){return this;}public Request build(){return new Request(u);}}}'
+        stubs["okhttp3.ResponseBody"]='public class ResponseBody{final byte[] bytes;ResponseBody(String s){bytes=s.getBytes(java.nio.charset.StandardCharsets.UTF_8);}public long contentLength(){return bytes.length;}public java.io.InputStream byteStream(){return new java.io.ByteArrayInputStream(bytes);}}'
+        stubs["okhttp3.Response"]='public class Response implements java.io.Closeable{final String value;Response(String v){value=v;}public int code(){return value==null?503:200;}public ResponseBody body(){return value==null?null:new ResponseBody(value);}public void close(){}}'
         stubs["okhttp3.Call"]='public interface Call {Response execute() throws java.io.IOException;}'
         stubs["okhttp3.ConnectionPool"]='public class ConnectionPool {public void evictAll(){}}'
-        stubs["okhttp3.Dispatcher"]='public class Dispatcher {public java.util.concurrent.ExecutorService executorService(){throw new AssertionError("network disabled");}}'
-        stubs["okhttp3.OkHttpClient"]='public class OkHttpClient {public static class Builder{public Builder followRedirects(boolean b){return this;}public Builder followSslRedirects(boolean b){return this;}public Builder authenticator(Authenticator a){return this;}public Builder proxyAuthenticator(Authenticator a){return this;}public Builder cookieJar(CookieJar c){return this;}public Builder connectTimeout(long t,java.util.concurrent.TimeUnit u){return this;}public Builder readTimeout(long t,java.util.concurrent.TimeUnit u){return this;}public Builder callTimeout(long t,java.util.concurrent.TimeUnit u){return this;}public Builder retryOnConnectionFailure(boolean b){return this;}public OkHttpClient build(){return new OkHttpClient();}}public Call newCall(Request r){throw new AssertionError("network disabled");}public ConnectionPool connectionPool(){return new ConnectionPool();}public Dispatcher dispatcher(){return new Dispatcher();}}'
+        stubs["okhttp3.Dispatcher"]='public class Dispatcher {public java.util.concurrent.ExecutorService executorService(){return java.util.concurrent.Executors.newSingleThreadExecutor();}}'
+        stubs["okhttp3.OkHttpClient"]='public class OkHttpClient {public static class Builder{public Builder followRedirects(boolean b){return this;}public Builder followSslRedirects(boolean b){return this;}public Builder authenticator(Authenticator a){return this;}public Builder proxyAuthenticator(Authenticator a){return this;}public Builder cookieJar(CookieJar c){return this;}public Builder connectTimeout(long t,java.util.concurrent.TimeUnit u){return this;}public Builder readTimeout(long t,java.util.concurrent.TimeUnit u){return this;}public Builder callTimeout(long t,java.util.concurrent.TimeUnit u){return this;}public Builder retryOnConnectionFailure(boolean b){return this;}public OkHttpClient build(){return new OkHttpClient();}}public static final java.util.Map<String,String> fixtures=new java.util.HashMap<>();public static int calls;public Call newCall(Request r){if(!fixtures.containsKey(r.url))throw new AssertionError("network disabled");calls++;return ()->new Response(fixtures.get(r.url));}public ConnectionPool connectionPool(){return new ConnectionPool();}public Dispatcher dispatcher(){return new Dispatcher();}}'
         classpath=os.pathsep.join(map(str,[android,gson,nano]));javac=str(jdk/"bin/javac")
         sources=[write(src,k,v) for k,v in stubs.items()]+[str(p) for p in sorted(HERE.glob("Lumi*.java"))]
         subprocess.run([javac,"--release","8","-encoding","UTF-8","-cp",classpath,"-d",str(out)]+sources,check=True)
@@ -185,6 +222,6 @@ public static Result searchContent(Site s,String term,boolean quick,String page)
                "android.os.Build":'public class Build {public static String MODEL="TV fixture";public static class VERSION{public static int SDK_INT=30;}}',"android.os.SystemClock":'public class SystemClock {public static long offset=0;public static long elapsedRealtime(){return offset+java.lang.System.nanoTime()/1000000L;}}'}
         fsrc=[write(fake,k,v) for k,v in fakes.items()];cptest=os.pathsep.join(map(str,[out,gson,nano,android]))
         subprocess.run([javac,"--release","8","-encoding","UTF-8","-d",str(shim),"-cp",cptest]+fsrc+[str(HERE/"BridgeContract.java")],check=True)
-        subprocess.run([str(jdk/"bin/java"),"-cp",str(shim)+os.pathsep+cptest,PROC+"BridgeContract"],check=True)
+        subprocess.run([str(jdk/"bin/java"),"-cp",str(shim)+os.pathsep+cptest,PROC+"BridgeContract"]+(["live28"] if a.focused_live28 else []),check=True)
 if __name__=="__main__":main()
 
