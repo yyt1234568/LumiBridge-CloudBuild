@@ -10,7 +10,7 @@ import java.util.*;
 public final class LumiTrace {
     private LumiTrace(){}
     private static final Set<String> STAGES=new HashSet<>(Arrays.asList("switch","switch_challenge","pin_candidate","pin_approve","pin_revoke","config","copy","fetch","catalog","lists","jar","sites","rest","jar_checksum","jar_download","jar_fallback","jar_init","jar_cache","plugin","home","category","search","detail","play","unknown"));
-    private static final Set<String> RESULTS=new HashSet<>(Arrays.asList("ok","failed","unknown","busy","timeout","load_timeout","load_failed","interrupted","invalid_request","invalid_filters","not_available","not_found","method","unavailable","plugin_paused","verification_required","source_trust_required","subscription_grant_required","switch_signature_invalid","jar_download","jar_checksum","jar_invalid","jar_entry_init","plugin_native","plugin_class","plugin_tls","plugin_dns","plugin_timeout","plugin_init","plugin_failed","jar_unverified","gitee_api_ok","gitee_api_not_applicable","gitee_api_no_checksum","gitee_api_denied","gitee_api_http","gitee_api_tls","gitee_api_timeout","gitee_api_malformed","gitee_api_too_large","gitee_api_mismatch","gitee_api_io","gitee_api_archive_invalid","pin_required","pin_failed","pin_used","pin_unavailable","pin_candidate_failed","pin_mismatch","pin_signature_invalid","cache_matching_md5","cache_preferred_verified","cache_fallback_verified","artifact_validated","ready","deferred","unverified","not_required"));
+    private static final Set<String> RESULTS=new HashSet<>(Arrays.asList("ok","failed","unknown","busy","timeout","load_timeout","load_failed","interrupted","invalid_request","invalid_filters","not_available","not_found","method","unavailable","plugin_paused","verification_required","source_trust_required","subscription_grant_required","switch_signature_invalid","jar_download","jar_checksum","jar_invalid","jar_entry_init","plugin_native","plugin_class","plugin_tls","plugin_dns","plugin_timeout","plugin_init","plugin_failed","plugin_call_failed","plugin_response_schema","plugin_extract_failed","bridge_encode_failed","provider_refused","provider_verification_required","provider_login_required","provider_resource_missing","source_changed","jar_unverified","gitee_api_ok","gitee_api_not_applicable","gitee_api_no_checksum","gitee_api_denied","gitee_api_http","gitee_api_tls","gitee_api_timeout","gitee_api_malformed","gitee_api_too_large","gitee_api_mismatch","gitee_api_io","gitee_api_archive_invalid","pin_required","pin_failed","pin_used","pin_unavailable","pin_candidate_failed","pin_mismatch","pin_signature_invalid","cache_matching_md5","cache_preferred_verified","cache_fallback_verified","artifact_validated","ready","deferred","unverified","not_required"));
     private static final int ROWS=64, BYTES=24576;
     static final class Box {boolean active=true;final ArrayDeque<JsonObject> events=new ArrayDeque<>();}
     public static final class Context{
@@ -28,12 +28,13 @@ public final class LumiTrace {
         JsonObject j=new JsonObject();j.addProperty("id",context.id);j.addProperty("at",System.currentTimeMillis()/1000L);
         j.addProperty("stage",stage(stage));j.addProperty("event",event);
         if(!"start".equals(event)){j.addProperty("ms",duration(begin));j.addProperty("result",result(outcome));}
-        if(http==null&&failure!=null)http=LumiDiagnostics.httpStatus(failure);
-        if(http!=null&&http>=100&&http<=599)j.addProperty("http",http);
+        if(http!=null&&http>=100&&http<=599){j.addProperty("http",http);j.addProperty("bridgeStatus",http);}
         if(failure!=null){
             j.add("causes",LumiDiagnostics.causes(failure));
             LumiDiagnostics.Problem problem=LumiDiagnostics.failure(failure,Arrays.asList("home","category","search","detail","play").contains(stage)?"plugin":stage);
             if(problem.tls!=null)j.add("tlsDiagnostic",problem.tls);if(problem.fallback!=null)j.addProperty("artifactFallback",problem.fallback.code);
+            if(problem.playback!=null){j.addProperty("playStage",problem.playback.stage);if(problem.playback.providerStatus!=null)j.addProperty("providerStatus",problem.playback.providerStatus);}
+            if(problem.reportedStatus!=null)j.addProperty("reportedStatus",problem.reportedStatus);
         }
         return j;
     }

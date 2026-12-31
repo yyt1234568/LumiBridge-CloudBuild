@@ -1,4 +1,4 @@
-# LumiBridge 0.6.0（Build 22，Android-only）：安卓电视解析节点
+# LumiBridge 0.6.1（Build 23）：安卓电视解析节点
 
 本目录是 [LuckyWDGS/YingShiCang](https://github.com/LuckyWDGS/YingShiCang) 的 **独立 TV 安装包源码补丁**，不是原版 APK 自带的服务。包名 `com.lumi.bridge.tv`，Java 命名空间保持上游兼容。不会覆盖原影视仓，不需要 Google 服务、root 或实体 Apple TV。针对可安装兼容 Android APK 的 ARM 电视或电视盒子；电视品牌名称本身不代表其系统开放 APK 或一定允许后台运行。
 
@@ -111,3 +111,12 @@ JSON 中包含回环 URL 的字段统一把本机 `127.0.0.1` / `localhost` 的�
 - 无法匹配窗口时（包括 API24–28、独立第三方Activity/系统层或未知界面），前台服务通知中的明确「退出并暂停插件」仍是本应用安全出口；若主线程被第三方卡死，仍需 Android 系统停止应用再打开。没有通过反射或系统级覆盖强制控制第三方窗口，不承诺所有未知弹窗能自动关闭。
 - 管理页新增屏幕方向「自动（跟随系统）/横屏/竖屏」持久化本地选择，电视自动模式默认 sensorLandscape。屏幕旋转由同一 Activity 处理 configChanges，保留 ScrollView、全部控制按钮、滚动/遥控焦点及配对状态，不因旋转重新启动转接服务或触发订阅。实体手机/电视现场实际窗口和旋转仍需用户核验。
 - 既有 0.6.0 桥接快速搜索能力补齐：只有明确 quick=true 且上游 Site.isQuickSearch() 为真才用快速模式，普通搜索不变。
+
+
+### 0.6.1（Build 23）：播放桥接契约、作用域与可定位诊断
+
+- 使用固定上游 SiteApi.detailContent 已准备的 Vod.getFlags / Flag.getFlag/getShow / Episode.getUrl 线路，详情每个 VOD 增加 `bridge_lines: [{flag,name,episodes:[{name,id}]}]`。只以结构中真实数据为准（空数组也有效）；由旧客户端读取的原始线路字符串保持原样，不再全局替换 localhost 内容。
+- 仅实际媒体、图片、字幕、弹幕和指定配置 URL 字段允许回环代理 URL 改写；不改写站点/影片/剧集标识、线路、筛选、头字段和其他字符串。代理授权依旧按同一私网客户端、路径和查询限制。
+- 新配置的站点路由绑定当前 sourceId，可由旧客户端重新加载配置后使用；历史裸路由只能配合精确的 source 参数使用，否则 409 source_changed；客户端应刷新站点详情。桥接目录查询并行，播放解析串行，桥接切源与查询互斥；若本机操作改变配置身份或修订号，丢弃旧结果，不误调同 key 的新站点。
+- 通过固定上游两处真实 JSON 播放解析与 Source.fetch 调用以及播放器异常出口记录插件调用、提供方响应、地址提取、桥接序列化阶段。providerStatus 是提供方 JSON 固定状态码，bridgeStatus 是实际桥响应状态，reportedStatus 仅为可识别异常前缀中的数字；不输出供应商原消息、URL、头字段或密钥。提供方登录/人工验证仍须通过其规定流程，绝不绕过。
+- JVM 合成回归覆盖含空格、中文、+、百分号、分隔符、回环形态的精确不透明ID/线路、显式媒体地址回环改写、sourceId/revision 过期拒绝、串行播放器、切源互斥及敏感诊断。实际在线片源、登录/验证及设备播放仍需实机授权验收。

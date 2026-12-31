@@ -8,7 +8,7 @@ import os
 
 HERE = Path(__file__).resolve().parent
 PACKAGE = "com.fongmi.android.tv.server.process"
-NAMES = ["LumiBridgePause","LumiSafeExitReceiver","LumiBridgeOrientation","LumiVerificationWindow","LumiGiteePins", "LumiGiteeFallback", "LumiGiteeHttp", "LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
+NAMES = ["LumiPlayerEvidence","LumiBridgePause","LumiSafeExitReceiver","LumiBridgeOrientation","LumiVerificationWindow","LumiGiteePins", "LumiGiteeFallback", "LumiGiteeHttp", "LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
 
 def edit_once(text, old, new):
     if text.count(new) == 1: return text
@@ -86,6 +86,46 @@ def prepare(root, check=False):
         ('public void parseJar(String jar, BooleanSupplier recent, boolean preferCached) {\n        if (TextUtils.isEmpty(jar)) return;',f'{pause}.requirePlugin();')
     ]: bl=edit_once(bl,anchor,anchor+'\n        '+guard)
     planned[baseLoader]=bl
+
+    # Record the real official playback phases without changing provider decisions,
+    # validation or exception causes. ResourceResponseSchema is the authoritative
+    # structured provider rejection point, unlike a bridge HTTP500.
+    schema=file("app/src/main/java/com/fongmi/android/tv/api/ResourceResponseSchema.java")
+    sc=schema.read_text();evidence=PACKAGE+".LumiPlayerEvidence"
+    rejected='throw new IOException(missing ? "Resource not found" : "Source response unavailable", provider);'
+    sc=edit_once(sc,rejected,'if (!detail) throw '+evidence+'.provider(new IOException(missing ? "Resource not found" : "Source response unavailable", provider), code, status, error, message, missing);\n                '+rejected)
+    planned[schema]=sc
+    siteApi=file("app/src/main/java/com/fongmi/android/tv/api/SiteApi.java")
+    sa=siteApi.read_text()
+    caught="""timing("source_player", key, start, failure(error) + " drive=" + drive(flag) + spiderMs() + " " + net.end());
+            com.fongmi.android.tv.cloudlogin.DriveLogins.failed(flag, error, asked, sites);
+            throw error;"""
+    sa=edit_once(sa,caught,caught.replace("throw error;","throw "+evidence+'.mark(error,"plugin_call","plugin_call_failed");'))
+    # Only the two actual JSON playback paths use this exact anchor.
+    def every(text,old,new,count):
+        if text.count(new)==count:return text
+        if text.count(old)!=count:raise ValueError("上游布局不匹配："+old[:80])
+        return text.replace(old,new)
+    sa=every(sa,'Result result = App.gson().fromJson(ResourceResponseSchema.json(playerContent, false), Result.class).trans();',
+        'Result result = lumiDecodePlayer(playerContent);',2)
+    sa=every(sa,'result.setUrl(Source.get().fetch(result));','result.setUrl(lumiExtractPlayer(result));',4)
+    marker='    @NonNull\n    public static Result searchContent(@NonNull Site site, @NonNull String keyword, boolean quick, @NonNull String page) throws Exception {'
+    sa=edit_once(sa,marker,f"""    private static Result lumiDecodePlayer(String payload) throws Exception {{
+        try {{
+            Result result=App.gson().fromJson(ResourceResponseSchema.json(payload,false),Result.class).trans();
+            if(result.getUrl().isEmpty())throw new IOException("Player URL unavailable");
+            return result;
+        }}catch(Exception failure){{throw {evidence}.mark(failure,"provider_response","plugin_response_schema");}}
+    }}
+    private static String lumiExtractPlayer(Result result) throws Exception {{
+        try {{
+            String value=Source.get().fetch(result);
+            if(value==null||value.isEmpty())throw new IOException("Player address unavailable");
+            return value;
+        }}catch(Exception failure){{throw {evidence}.mark(failure,"source_extract","plugin_extract_failed");}}
+    }}
+"""+marker)
+    planned[siteApi]=sa
 
     # Existing source remains the authority; these wrappers only emit bounded metadata.
     jar=file("app/src/main/java/com/fongmi/android/tv/api/loader/JarLoader.java")

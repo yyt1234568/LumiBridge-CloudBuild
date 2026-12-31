@@ -492,16 +492,49 @@ public final class BridgeContract{
         expect(!mediaHeaders.has("Authorization")&&!mediaHeaders.has("X-Private"),"arbitrary auth headers not forwarded");
         Map<String,String> injected=new LinkedHashMap<>();injected.put("Accept","video/*\r\nCookie: injected");injected.put("Accept-Language","fr");injected.put("accept-language","en");injected.put("User-Agent",String.join("",Collections.nCopies(2049,"a")));
         JsonObject cleaned=LumiSources.playbackHeaders(injected);expect(cleaned.entrySet().size()==1&&cleaned.get("Accept-Language").getAsString().equals("fr"),"injected oversized duplicate header inputs fail safely");
+        // Official prepared detail, versus the raw legacy playlist: exact opaque round trip.
+        params.clear();params.put("ids","fixture");JsonObject detail=request(Method.GET,site,"");
+        JsonObject suppliedVod=detail.getAsJsonArray("list").get(0).getAsJsonObject();
+        JsonObject line=suppliedVod.getAsJsonArray("bridge_lines").get(0).getAsJsonObject();
+        JsonObject episode=line.getAsJsonArray("episodes").get(0).getAsJsonObject();
+        expect(line.get("flag").getAsString().equals(com.fongmi.android.tv.api.SiteApi.DETAIL_FLAG)&&line.get("name").getAsString().equals("线路展示名"),"actual provider flag separate from display name");
+        expect(episode.get("id").getAsString().equals(com.fongmi.android.tv.api.SiteApi.DETAIL_ID),"opaque exact episode ID including local-like string and surrounding spaces");
+        expect(suppliedVod.get("vod_id").getAsString().equals(com.fongmi.android.tv.api.SiteApi.DETAIL_VOD_ID)&&suppliedVod.get("vod_play_url").getAsString().contains("127.0.0.1:9978"),"original opaque IDs and legacy playlist never rewritten");
+        expect(suppliedVod.get("vod_pic").getAsString().equals("http://"+host+"/proxy?file=poster"),"actual poster URL rewritten");
+        params.put("ids","fixture-empty");expect(request(Method.GET,site,"").getAsJsonArray("list").get(0).getAsJsonObject().getAsJsonArray("bridge_lines").size()==0,"actual empty prepared lines authoritative");
+        String source=cfg.get("sourceId").getAsString(),bare=path+"s-"+LumiSources.label("fixture");
+        params.clear();params.put("play",episode.get("id").getAsString());params.put("flag",line.get("flag").getAsString());params.put("source",source);
+        request(Method.GET,site,"");
+        expect(status==200&&com.fongmi.android.tv.api.SiteApi.DETAIL_FLAG.equals(com.fongmi.android.tv.api.SiteApi.lastPlayFlag)&&com.fongmi.android.tv.api.SiteApi.DETAIL_ID.equals(com.fongmi.android.tv.api.SiteApi.lastPlayId),"actual play uses exact authoritative flag and ID");
+        request(Method.GET,bare,"");expect(status==200,"old bare route with explicit matching source scope safe");
+        params.remove("source");request(Method.GET,bare,"");expect(status==409,"bare stale legacy route refused");
+        int playCount=com.fongmi.android.tv.api.SiteApi.lastPlayCount;params.put("source","mismatch");
+        request(Method.GET,site,"");expect(status==409&&com.fongmi.android.tv.api.SiteApi.lastPlayCount==playCount,"mismatching explicit source stops plugin dispatch");
+        params.remove("source");String previous=VodConfig.url;VodConfig.url="https://fixture.invalid/other";
+        try{request(Method.GET,site,"");expect(status==409&&com.fongmi.android.tv.api.SiteApi.lastPlayCount==playCount,"previous config alias cannot dispatch same-key plugin in new source");}finally{VodConfig.url=previous;}
+        params.put("play","fixture-revision");request(Method.GET,site,"");expect(status==409,"local config revision changed while playing: no old result released");
+        params.put("play","fixture");LumiSources.PLAY.acquire();
+        try{request(Method.GET,site,"");expect(status==503,"concurrent global player resolves serialize");}finally{LumiSources.PLAY.release();}
+        // Separate the provider's structured numeric code from the bridge's actual HTTP response.
+        params.put("play","fixture-refusal");JsonObject refusal=request(Method.GET,site,"");
+        expect(status==500&&"provider_verification_required".equals(refusal.get("error").getAsString())&&"provider_response".equals(refusal.get("playStage").getAsString())&&refusal.get("providerStatus").getAsInt()==403&&!refusal.toString().contains("private.invalid"),"fixed provider verification reason and status no private response");
+        params.put("play","fixture-extract");JsonObject extraction=request(Method.GET,site,"");
+        expect(status==500&&"plugin_extract_failed".equals(extraction.get("error").getAsString())&&"source_extract".equals(extraction.get("playStage").getAsString()),"extraction phase distinguished");
+        params.put("play","fixture-schema");JsonObject schema=request(Method.GET,site,"");
+        expect(status==500&&"plugin_response_schema".equals(schema.get("error").getAsString())&&"provider_response".equals(schema.get("playStage").getAsString()),"provider schema phase distinguished");
+        params.clear();params.put("play","fixture");request(Method.GET,site,"");
         JsonObject subOut=new JsonObject();
         LumiSources.exportSubs(new JsonParser().parse("{\"subs\":[{},null,{\"url\":\"/cn.vtt\",\"name\":\"Chinese\",\"Cookie\":\"private\"}]}"),subOut);
         JsonArray tracks=subOut.getAsJsonArray("subs");
         expect(tracks.size()==1&&tracks.get(0).getAsJsonObject().get("url").getAsString().equals("/cn.vtt")&&!tracks.get(0).getAsJsonObject().has("Cookie"),"optional subtitle fields and allowlist");
         expect(LumiSources.upstreamAllowed(session(Method.GET,""),"/proxy"),"only minted upstream URL");
         expect(!LumiSources.upstreamAllowed(session(Method.GET,""),"/action"),"upstream management stays private");peer="10.0.0.9";expect(!LumiSources.upstreamAllowed(session(Method.GET,""),"/proxy"),"proxy peer isolation");peer="192.168.1.9";
-        JsonElement escaped=new JsonParser().parse("{\"u\":\"http:\\/\\/localhost:6234\\/proxy?x=1\"}");expect(LumiSources.rewrite(escaped,"http://"+host,peer).getAsJsonObject().get("u").getAsString().equals("http://"+host+"/proxy?x=1"),"escaped JSON");
+        JsonElement escaped=new JsonParser().parse("{\"u\":\"http:\\/\\/localhost:6234\\/proxy?x=1\"}");expect(LumiSources.networkURL(escaped.getAsJsonObject().get("u"),"http://"+host,peer).getAsString().equals("http://"+host+"/proxy?x=1"),"escaped JSON");
         request(Method.GET,path+"switch","");expect(status==200&&SourceManager.changes==0,"GET switch no changes");
         String url="https://fixtures.example/new";request(Method.POST,path+"switch","{\"url\":\""+url+"\"}");expect(status==403&&SourceManager.changes==0,"unknown code source cannot be activated with old bearer");
         expect(LumiTrust.trustLocal(url),"enroll trusted source through local control");
+        LumiSources.SOURCE.readLock().lock();
+        try{request(Method.POST,path+"switch","{\"url\":\""+url+"\"}");expect(status==409&&SourceManager.changes==0,"switch cannot mutate while source is in use");}finally{LumiSources.SOURCE.readLock().unlock();}
         JsonObject sw=request(Method.POST,path+"switch","{\"url\":\""+url+"\"}");expect(status==200&&SourceManager.changes==1&&sw.get("config").getAsString().equals(path+"config"),"known source directly activated on UI scheduler");
         expect(!sw.get("jarReady").getAsBoolean()&&sw.get("jarState").getAsString().equals("deferred"),"site-level JAR is lazy, not reported ready because sites exist");
         String httpURL="http://fixtures.example:8080/path-token?secret=fixture-secret";
@@ -556,7 +589,7 @@ public final class BridgeContract{
         expect(LumiDiagnostics.failure(proxy).detail.equals("plugin_tls: SSLHandshakeException (TLS proxy)"),"TLS numeric proxy signal");
         LumiDiagnostics.began(VodConfig.get(),"fixture.jar");LumiDiagnostics.failed(VodConfig.get(),"fixture.jar",problems[0]);
         JsonObject statusJson=request(Method.GET,path+"status","");
-        expect(statusJson.get("lastSiteFailure").getAsString().equals(pluginFailure.get("detail").getAsString()),"status records last site error safely");
+        expect(statusJson.get("lastSiteFailure").getAsString().equals(schema.get("detail").getAsString()),"status records last site error safely");
         expect(!statusJson.get("jarReady").getAsBoolean()&&statusJson.get("jarState").getAsString().equals("failed")&&statusJson.get("detail").getAsString().equals("jar_download: IOException (HTTP 403)"),"swallowed warmup error observable without rerunning loader");
         com.fongmi.android.tv.api.loader.BaseLoader.hash=String.join("",Collections.nCopies(64,"a"));
         JsonObject recovered=request(Method.POST,path+"switch",httpBody);expect(recovered.get("jarReady").getAsBoolean()&&!recovered.has("jarError"),"loaded exact artifact clears warmup diagnostic");

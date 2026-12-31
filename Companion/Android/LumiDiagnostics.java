@@ -50,9 +50,10 @@ public final class LumiDiagnostics {
         final String code, detail;
         final JsonObject tls;
         LumiGiteeFallback.Result fallback;
+        LumiPlayerEvidence.Signal playback;Integer reportedStatus;
         Problem(String code,String detail){this(code,detail,null);}
         Problem(String code,String detail,JsonObject tls){this.code=code;this.detail=detail;this.tls=tls;}
-        void addTo(JsonObject json){json.addProperty("detail",detail);if(tls!=null)json.add("tlsDiagnostic",tls);if(fallback!=null)json.addProperty("artifactFallback",fallback.code);}
+        void addTo(JsonObject json){json.addProperty("detail",detail);if(tls!=null)json.add("tlsDiagnostic",tls);if(fallback!=null)json.addProperty("artifactFallback",fallback.code);if(playback!=null){json.addProperty("playStage",playback.stage);if(playback.providerStatus!=null)json.addProperty("providerStatus",playback.providerStatus);}if(reportedStatus!=null)json.addProperty("reportedStatus",reportedStatus);}
 
     }
     static JsonArray causes(Throwable failure){
@@ -73,7 +74,7 @@ public final class LumiDiagnostics {
     static JsonObject deviceContext(){
         JsonObject j=new JsonObject();long now=System.currentTimeMillis()/1000L;if(date(now))j.addProperty("deviceTime",now);
         int api=Build.VERSION.SDK_INT;if(api>=1&&api<=100)j.addProperty("api",api);
-        j.addProperty("build",22);return j;
+        j.addProperty("build",23);return j;
     }
     static Integer httpStatus(Throwable t){
         Set<Throwable> seen=Collections.newSetFromMap(new IdentityHashMap<Throwable,Boolean>());
@@ -185,10 +186,13 @@ public final class LumiDiagnostics {
             String why="unknown".equals(tls.kind)&&" (HTTP 407)".equals(status)?"proxy":tls.kind;
             String sourceStage="jar_checksum".equals(stage)?"jar_checksum":"jar_download".equals(generic)?"jar_download":defaultStage;
             if(!Arrays.asList("jar_checksum","jar_download","plugin","unknown").contains(sourceStage))sourceStage="unknown";
-            Problem answer=new Problem("plugin_tls","plugin_tls: "+tls.cause+" (TLS "+why+")",tlsMetadata(failure,certPath,sourceStage,why));answer.fallback=LumiGiteeFallback.outcome(failure);return answer;
+            Problem answer=new Problem("plugin_tls","plugin_tls: "+tls.cause+" (TLS "+why+")",tlsMetadata(failure,certPath,sourceStage,why));
+            answer.fallback=LumiGiteeFallback.outcome(failure);answer.playback=LumiPlayerEvidence.find(failure);answer.reportedStatus=httpStatus(failure);return answer;
         }
-        String code=stage!=null?stage:entry?"jar_entry_init":abi?"plugin_native":specific!=null?specific:generic!=null?generic:"plugin_failed";
-        return new Problem(code,code+": "+root+status);
+        LumiPlayerEvidence.Signal playback=LumiPlayerEvidence.find(failure);
+        String code=stage!=null?stage:entry?"jar_entry_init":abi?"plugin_native":specific!=null?specific:generic!=null?generic:playback!=null?playback.code:"plugin_failed";
+        Problem answer=new Problem(code,code+": "+root+(playback==null?status:""));
+        answer.playback=playback;answer.reportedStatus=httpStatus(failure);return answer;
     }
     // Weak keys distinguish failed/switched configurations without exporting or persisting private addresses.
     private static final Map<VodConfig,Probe> probes=new WeakHashMap<>();
