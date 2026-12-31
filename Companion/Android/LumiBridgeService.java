@@ -25,7 +25,10 @@ public class LumiBridgeService extends Service {
         try{
             Notification.Builder b;if(Build.VERSION.SDK_INT>=26){NotificationManager m=(NotificationManager)getSystemService(NOTIFICATION_SERVICE);if(m==null)throw new IllegalStateException();m.createNotificationChannel(new NotificationChannel(CHANNEL,"LumiBridge 局域网转接",NotificationManager.IMPORTANCE_LOW));b=new Notification.Builder(this,CHANNEL);}else b=new Notification.Builder(this);
             PendingIntent open=PendingIntent.getActivity(this,0,new Intent(this,LumiBridgeActivity.class),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
-            Notification n=b.setContentTitle("LumiBridge 正在运行").setContentText("已配对的电视可以使用局域网转接").setSmallIcon(android.R.drawable.stat_notify_sync).setOngoing(true).setContentIntent(open).build();
+            Intent pauseIntent=new Intent(this,LumiSafeExitReceiver.class).setAction(LumiSafeExitReceiver.ACTION);
+            PendingIntent pause=PendingIntent.getBroadcast(this,5206,pauseIntent,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+            Notification n=b.setContentTitle("LumiBridge 正在运行").setContentText(LumiBridgePause.paused()?"插件已暂停，配对保留；打开管理页面恢复":"已配对的电视可以使用局域网转接").setSmallIcon(android.R.drawable.stat_notify_sync).setOngoing(true).setContentIntent(open)
+                .addAction(new Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel,"退出并暂停插件",pause).build()).build();
             if(Build.VERSION.SDK_INT>=34)startForeground(5205,n,android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);else startForeground(5205,n);
         }catch(RuntimeException blocked){state="前台服务受限，请检查系统设置后重试";stopSelf();return START_NOT_STICKY;}
         active=true;if(!startupChecked){startupChecked=true;LumiSources.restoreIfEmpty();}queue.removeCallbacks(health);queue.post(health);return START_STICKY;

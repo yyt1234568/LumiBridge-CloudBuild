@@ -2,6 +2,7 @@
 package com.fongmi.android.tv.server.process;
 import android.app.*;
 import android.content.*;
+import android.content.res.Configuration;
 import android.os.*;
 import android.provider.Settings;
 import android.net.Uri;
@@ -11,16 +12,20 @@ import com.fongmi.android.tv.api.config.VodConfig;
 import java.util.*;
 /** Separate Leanback launcher; no touchscreen or Google services required. */
 public final class LumiBridgeActivity extends Activity {
-    private final Handler ui=new Handler(Looper.getMainLooper());private TextView status,code;private Button approveDevice,diagnosticSwitch,diagnosticOpen;private LinearLayout box;
+    private final Handler ui=new Handler(Looper.getMainLooper());private TextView status,code;private Button approveDevice,diagnosticSwitch,diagnosticOpen,pausePlugins,orientation;private LinearLayout box;private ScrollView scroll;private LumiVerificationWindow verification;
     private int dp(int n){return Math.round(getResources().getDisplayMetrics().density*n);}
     private void title(String s,int sp){TextView t=new TextView(this);t.setText(s);t.setTextSize(sp);t.setTextColor(Color.WHITE);box.addView(t);}
     private TextView info(){TextView v=new TextView(this);v.setTextSize(21);v.setTextColor(Color.WHITE);box.addView(v);return v;}
     private Button btn(String s,Runnable r){Button b=new Button(this);b.setText(s);b.setAllCaps(false);b.setFocusable(true);b.setOnClickListener(v->r.run());box.addView(b);return b;}
     @Override public void onCreate(Bundle b){
-        super.onCreate(b);ScrollView scroll=new ScrollView(this);box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setPadding(dp(48),dp(28),dp(48),dp(28));box.setBackgroundColor(Color.rgb(19,27,38));scroll.addView(box);setContentView(scroll);
-        title("LumiBridge · 电视解析节点 0.6.0 (21)",30);status=info();code=info();
+        super.onCreate(b);scroll=new ScrollView(this);scroll.setFillViewport(true);box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setBackgroundColor(Color.rgb(19,27,38));scroll.addView(box);setContentView(scroll);layoutFor(getResources().getConfiguration());
+        verification=new LumiVerificationWindow(this,()->LumiBridgePause.exitLocal(this,true));
+        title("LumiBridge · 电视解析节点 0.6.0 (22)",30);status=info();code=info();
         title("新设备配对时只核对一次设备指纹并确认订阅控制权限；之后由该设备自动选择订阅。第三方插件可能在本机运行。仅限可信设备及家庭网。",16);
         btn("开启 / 重启转接服务",()->{LumiTrust.prefs().edit().putBoolean("enabled",true).apply();LumiBridgeService.start(this);}).requestFocus();
+        pausePlugins=btn("暂停插件并安全退出",this::pauseOrResume);
+        orientation=btn("屏幕方向：自动",this::chooseOrientation);
+        btn("关闭管理页面（转接服务继续运行）",this::finish);
         btn("刷新 6 位配对码（10 分钟有效）",()->{LumiTrust.refresh();refresh();});
         approveDevice=btn("确认新配对设备的订阅控制权限",this::approveDevice);
         btn("管理旧版设备的可信订阅来源",this::manageSources);
@@ -44,7 +49,46 @@ public final class LumiBridgeActivity extends Activity {
         btn("停止服务并关闭开机启动",()->{LumiTrust.prefs().edit().putBoolean("enabled",false).apply();stopService(new Intent(this,LumiBridgeService.class));refresh();});
         if(!LumiTrust.prefs().contains("enabled")){LumiTrust.prefs().edit().putBoolean("enabled",true).apply();LumiTrust.refresh();}
         if(LumiTrust.prefs().getBoolean("enabled",false))LumiBridgeService.start(this);
+        applyOrientation();
     }
+    private boolean television(){
+        return (getResources().getConfiguration().uiMode & Configuration.UI_MODE_TYPE_MASK)==Configuration.UI_MODE_TYPE_TELEVISION;
+    }
+    private void layoutFor(Configuration c){
+        if(box==null)return;
+        boolean landscape=c.orientation==Configuration.ORIENTATION_LANDSCAPE;
+        // The same scrollable, focusable controls stay attached during rotation.
+        int horizontal=c.screenWidthDp>=720?48:landscape?28:20;
+        box.setPadding(dp(horizontal),dp(landscape?16:24),dp(horizontal),dp(landscape?16:24));
+    }
+    private void applyOrientation(){
+        int wanted=LumiBridgeOrientation.requested(LumiBridgeOrientation.selected(),television());
+        if(getRequestedOrientation()!=wanted)try{setRequestedOrientation(wanted);}catch(RuntimeException unsupported){Toast.makeText(this,"系统未允许强制旋转，可改用自动方向",Toast.LENGTH_SHORT).show();}
+    }
+    private static String orientationLabel(String mode){
+        return "landscape".equals(mode)?"横屏":"portrait".equals(mode)?"竖屏":"自动（跟随系统）";
+    }
+    private void chooseOrientation(){
+        String[] modes={"auto","landscape","portrait"},labels={"自动（跟随系统）","横屏","竖屏"};
+        int selected=Arrays.asList(modes).indexOf(LumiBridgeOrientation.selected());
+        AlertDialog choose=new AlertDialog.Builder(this).setTitle("屏幕方向")
+            .setSingleChoiceItems(labels,selected,(d,i)->{
+                if(LumiBridgeOrientation.save(modes[i])){d.dismiss();applyOrientation();refresh();}
+                else Toast.makeText(this,"方向设置未保存",Toast.LENGTH_SHORT).show();
+            }).setNegativeButton("取消",null).create();
+        choose.show();
+    }
+    private void pauseOrResume(){
+        if(LumiBridgePause.paused()){
+            confirm("恢复第三方插件？此操作不会直接启动上次片源；下一次由 LumiBox 主动同步订阅后才可能请求插件。",()->{
+                boolean saved=LumiBridgePause.resumeLocal();if(saved&&LumiBridgeService.active)LumiBridgeService.start(this);Toast.makeText(this,saved?"已恢复，请在 LumiBox 重新同步":"恢复失败，保持暂停",Toast.LENGTH_LONG).show();
+            });
+        }else{
+            confirm("暂停第三方插件并退出本应用？已配对设备、订阅和固定备用授权均保留，重新打开 LumiBridge 后可手动恢复。",()->LumiBridgePause.exitLocal(this,false));
+        }
+    }
+    @Override public void onConfigurationChanged(Configuration newConfig){super.onConfigurationChanged(newConfig);layoutFor(newConfig);}
+    @Override public void onWindowFocusChanged(boolean focused){super.onWindowFocusChanged(focused);if(verification!=null)verification.focus(focused);}
     private static String grantLabel(String id){
         String grant=LumiTrust.localGrant(id);
         return "granted".equals(grant)?"已授予订阅控制":"pending".equals(grant)?"待确认设备":"旧版配对";
@@ -86,6 +130,10 @@ public final class LumiBridgeActivity extends Activity {
     private void confirm(String label,Runnable yes){new AlertDialog.Builder(this).setTitle(label).setPositiveButton("确定",(d,w)->{yes.run();refresh();}).setNegativeButton("取消",null).show();}
     private void refresh(){String current="";try{current=LumiSources.pendingHost(VodConfig.getUrl());}catch(RuntimeException ignored){}
         status.setText("状态："+LumiBridgeService.state+"    地址："+LumiSources.lan()+"\n设备："+LumiBridgeService.deviceName()+"    已配对："+LumiTrust.devices().size()+"    保活："+(LumiTrust.prefs().getBoolean("wake",false)?"开启":"关闭")+"\n当前已同步订阅域名："+(current==null||current.isEmpty()?"无":current));
+        boolean paused=LumiBridgePause.paused();
+        pausePlugins.setText(paused?"恢复第三方插件（手动）":"暂停插件并安全退出");
+        orientation.setText("屏幕方向："+orientationLabel(LumiBridgeOrientation.selected()));
+        if(paused)status.append("\n第三方插件已安全暂停，配对和固定备用授权均保留；请手动恢复。");
         String siteFailure = LumiSources.lastSiteFailure;
         if (!siteFailure.isEmpty()) status.append("\n最近片源错误：" + siteFailure);
         boolean diagnostics=LumiTrust.prefs().getBoolean("displayDiagnostics",false);
@@ -102,6 +150,7 @@ public final class LumiBridgeActivity extends Activity {
         approveDevice.setEnabled(count>0);
     }
     private final Runnable tick=new Runnable(){public void run(){refresh();ui.postDelayed(this,2000);}};
-    @Override public void onResume(){super.onResume();ui.post(tick);}
-    @Override public void onPause(){ui.removeCallbacks(tick);super.onPause();}
+    @Override public void onResume(){super.onResume();if(verification!=null)verification.resume();ui.post(tick);}
+    @Override public void onPause(){ui.removeCallbacks(tick);if(verification!=null)verification.pause();super.onPause();}
+    @Override public void onDestroy(){if(verification!=null)verification.close();super.onDestroy();}
 }

@@ -345,6 +345,13 @@ public final class BridgeContract{
         expect(status==200&&"approved".equals(grant.get("pinState").getAsString())&&grant.get("pinBlob").getAsString().equals(blob),"one explicit fixed version approval, no load");
         expect(!LumiTrust.prefs().getAll().toString().contains("private-raw-fixture")&&!LumiTrust.prefs().getAll().toString().contains("private-source-fixture"),"pin stores digests and fixed object only");
         request(Method.POST,path+"pinApprove",approved.toString());expect(status==403,"approval cannot replay");
+        Map<String,?> approvedBeforePause=LumiTrust.prefs().getAll();
+        expect(LumiBridgePause.pauseLocal(true)&&LumiBridgePause.paused()&&"verification_required".equals(LumiBridgePause.reason()),"local verification pause persists");
+        expect("granted".equals(LumiTrust.grant(token))&&LumiTrust.auth(token),"pause is not pairing revocation");
+        String heldPinKey=null;for(String k:approvedBeforePause.keySet())if(k.startsWith("fixedPlugin.")){heldPinKey=k;break;}
+        expect(heldPinKey!=null&&approvedBeforePause.get(heldPinKey).equals(LumiTrust.prefs().getAll().get(heldPinKey)),"fixed version approval retained during pause");
+        expect(LumiBridgePause.resumeLocal()&&!LumiBridgePause.paused(),"only local resume clears gate");
+        expect(approvedBeforePause.get(heldPinKey).equals(LumiTrust.prefs().getAll().get(heldPinKey)),"resume does not remove pin");
         String virtual=LumiDiagnostics.began(VodConfig.get(),raw);
         expect(LumiGiteePins.virtual(virtual)&&!virtual.contains(raw)&&!virtual.contains(blob),"distinct random loader namespace");
         LumiGiteePins.Binding binding=LumiGiteePins.active(virtual);expect(binding!=null&&LumiGiteePins.still(binding),"approved exact binding active");
@@ -380,6 +387,52 @@ public final class BridgeContract{
         }finally{
             target.delete();LumiTrust.revoke(owner);VodConfig.url=initial;LumiDiagnostics.began(VodConfig.get(),"");
         }
+    }
+    private void recoveryAndRotation(String legacy)throws Exception{
+        expect(!LumiBridgePause.paused(),"recovery begins unpaused");
+        KeyPair key=keyPair();LumiTrust.refresh();
+        String token=request(Method.POST,"/lumi/pair",pairing(key,LumiTrust.display(),"Recovery fixture").toString()).get("token").getAsString();
+        String owner=LumiTrust.enc(LumiTrust.hash(token)),path="/lumi/"+token+"/";
+        expect(LumiTrust.grantLocal(owner,rawPoint(key)),"existing recovery device grant");
+        String url="https://fixtures.invalid/authorized";
+        JsonObject queued=signed(key,token,nonce(token),url);
+        String oldURL=VodConfig.getUrl();Map<String,?> before=LumiTrust.prefs().getAll();int changes=SourceManager.changes,restores=VodConfig.restores;
+        expect(LumiBridgePause.pauseLocal(true)&&LumiBridgePause.paused(),"safe local exit persists pause before process termination");
+        java.lang.reflect.Field memory=LumiBridgePause.class.getDeclaredField("volatilePause");memory.setAccessible(true);memory.setBoolean(null,false);
+        expect(LumiBridgePause.paused(),"restart does not clear persistent pause");
+        expect(LumiTrust.auth(token)&&LumiTrust.auth(legacy)&&"granted".equals(LumiTrust.grant(token))&&oldURL.equals(VodConfig.getUrl()),"pause preserves old pairing and subscription");
+        for(Map.Entry<String,?> entry:before.entrySet())if(!Arrays.asList("pluginsPaused","pluginsPausedForVerification").contains(entry.getKey()))expect(Objects.equals(entry.getValue(),LumiTrust.prefs().getAll().get(entry.getKey())),"pause does not clear prior private state");
+        try{LumiBridgePause.requirePlugin();throw new AssertionError("paused plugin allowed");}catch(IllegalStateException blocked){expect(blocked.getCause() instanceof IOException,"upstream gate has safe typed refusal");}
+        JsonObject st=request(Method.GET,path+"status","");
+        expect(st.get("pluginPaused").getAsBoolean()&&!st.get("jarReady").getAsBoolean()&&"verification_required".equals(st.get("jarError").getAsString()),"paused status explicit verification failure never ready");
+        request(Method.POST,path+"switch",queued.toString());expect(status==409&&SourceManager.changes==changes,"queued signed switch cannot resume");
+        request(Method.POST,path+"switch",signed(key,token,nonce(token),url).toString());expect(status==409&&SourceManager.changes==changes,"new signed switch cannot resume");
+        request(Method.GET,path+"s-"+LumiSources.label("fixture"),"");expect(status==409,"paused crawler route blocked");
+        request(Method.POST,path+"pinCandidate","{}");expect(status==409,"paused fixed-plugin candidate cannot start");
+        request(Method.POST,path+"pinApprove","{}");expect(status==409,"paused plugin approval cannot start");
+        request(Method.POST,path+"resume","{}");expect(status==405||status==404,"no remote resume route");
+        VodConfig.empty=true;LumiSources.restoreIfEmpty();expect(VodConfig.restores==restores,"paused restart skips automatic plugin warmup");VodConfig.empty=false;
+        expect(LumiBridgePause.resumeLocal()&&!LumiBridgePause.paused()&&VodConfig.restores==restores&&SourceManager.changes==changes,"local resume does not trigger old source");
+        request(Method.POST,path+"switch",queued.toString());expect(status==403,"pre-pause challenge invalidated");
+        request(Method.POST,path+"switch",signed(key,token,nonce(token),url).toString());expect(status==200&&SourceManager.changes==changes+1,"fresh explicit signed sync after local resume");
+        expect(!request(Method.GET,path+"status","").get("pluginPaused").getAsBoolean(),"status confirms actual local resume");
+        expect(LumiBridgePause.pauseLocal(false)&&"plugin_paused".equals(LumiBridgePause.reason()),"manual pause not falsely labelled provider verification");
+        expect(LumiBridgePause.resumeLocal(),"resume from manual pause");
+        expect(LumiBridgeOrientation.requested("auto",false)==android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,"phone honors system rotation");
+        expect(LumiBridgeOrientation.requested("auto",true)==android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,"TV default sensor landscape");
+        expect(LumiBridgeOrientation.requested("landscape",false)==android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,"explicit landscape on phone");
+        expect(LumiBridgeOrientation.requested("portrait",true)==android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT,"explicit portrait available");
+        int beforeOrientation=SourceManager.changes;
+        expect(LumiBridgeOrientation.save("landscape")&&"landscape".equals(LumiBridgeOrientation.selected()),"landscape local preference persisted");
+        expect(!LumiBridgeOrientation.save("invalid")&&"landscape".equals(LumiBridgeOrientation.selected()),"invalid orientation rejected");
+        expect(LumiBridgeOrientation.save("portrait")&&LumiBridgeOrientation.save("auto")&&LumiTrust.auth(token)&&SourceManager.changes==beforeOrientation,"rotation choice does not re-pair or switch source");
+        expect(LumiVerificationWindow.title("请您先验证接口")&&!LumiVerificationWindow.title("请您先验证接口其它")&&!LumiVerificationWindow.title("扫码登录"),"exact known verification title, no broad login interception");
+        expect(LumiVerificationWindow.activation("激活")&&LumiVerificationWindow.activation("激活接口")&&!LumiVerificationWindow.activation("扫码")&&!LumiVerificationWindow.activation("确定"),"only exact activation label shapes");
+        for(int mask=0;mask<32;mask++){
+            boolean match=LumiVerificationWindow.signature((mask&1)!=0,(mask&2)!=0,(mask&4)!=0,(mask&8)!=0,(mask&16)!=0);
+            expect(match==(mask==31),"strict dialogue shape requires every condition");
+        }
+        LumiTrust.revoke(owner);
     }
     void run()throws Exception{
         LumiBridgeService.active=true;
@@ -517,6 +570,15 @@ public final class BridgeContract{
         LumiSources.SWITCH.acquire();try{request(Method.POST,path+"switch",httpBody);expect(status==409,"switch mutex");}finally{LumiSources.SWITCH.release();}
         officialGitee();
         fixedGitee(t);
+        recoveryAndRotation(t);
+        params.clear();params.put("wd","fixture");params.put("quick","true");
+        com.fongmi.android.tv.bean.Site.quickEnabled=false;
+        request(Method.GET,site,"");expect(status==200&&!com.fongmi.android.tv.api.SiteApi.lastQuick,"quick search refused when site capability is off");
+        com.fongmi.android.tv.bean.Site.quickEnabled=true;
+        request(Method.GET,site,"");expect(status==200&&com.fongmi.android.tv.api.SiteApi.lastQuick,"explicit quick=true and capability enabled");
+        params.put("quick","TRUE");request(Method.GET,site,"");expect(!com.fongmi.android.tv.api.SiteApi.lastQuick,"only exact quick=true");
+        params.remove("quick");request(Method.GET,site,"");expect(!com.fongmi.android.tv.api.SiteApi.lastQuick,"ordinary search unchanged");
+        com.fongmi.android.tv.bean.Site.quickEnabled=false;params.clear();
         transportEvidence();
         diagnosticJournal(t,site);
         signedGrant(t);

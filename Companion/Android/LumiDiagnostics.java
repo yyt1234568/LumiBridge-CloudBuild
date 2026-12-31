@@ -73,7 +73,7 @@ public final class LumiDiagnostics {
     static JsonObject deviceContext(){
         JsonObject j=new JsonObject();long now=System.currentTimeMillis()/1000L;if(date(now))j.addProperty("deviceTime",now);
         int api=Build.VERSION.SDK_INT;if(api>=1&&api<=100)j.addProperty("api",api);
-        j.addProperty("build",21);return j;
+        j.addProperty("build",22);return j;
     }
     static Integer httpStatus(Throwable t){
         Set<Throwable> seen=Collections.newSetFromMap(new IdentityHashMap<Throwable,Boolean>());
@@ -156,6 +156,9 @@ public final class LumiDiagnostics {
     }
     static Problem failure(Throwable failure){return failure(failure,"unknown");}
     static Problem failure(Throwable failure,String defaultStage) {
+        // A local safety pause cannot be misreported as a valid plugin or decoded provider response.
+        if(LumiBridgePause.paused())return new Problem(LumiBridgePause.reason(),LumiBridgePause.reason());
+
         String stage=null, generic=null, specific=null, root="Exception", status="";
         boolean entry=false, abi=false;
         TLS tls=new TLS();CertPathValidatorException certPath=null;

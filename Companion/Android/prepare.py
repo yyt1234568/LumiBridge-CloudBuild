@@ -8,7 +8,7 @@ import os
 
 HERE = Path(__file__).resolve().parent
 PACKAGE = "com.fongmi.android.tv.server.process"
-NAMES = ["LumiGiteePins", "LumiGiteeFallback", "LumiGiteeHttp", "LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
+NAMES = ["LumiBridgePause","LumiSafeExitReceiver","LumiBridgeOrientation","LumiVerificationWindow","LumiGiteePins", "LumiGiteeFallback", "LumiGiteeHttp", "LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
 
 def edit_once(text, old, new):
     if text.count(new) == 1: return text
@@ -71,6 +71,21 @@ def prepare(root, check=False):
     liveSites='setLives(Json.safeListElement(object, "lives").stream().map(e -> Live.objectFrom(e, spider)).distinct().collect(Collectors.toCollection(ArrayList::new)));'
     lv=edit_once(lv,liveSites,liveSites+'\n        if (!loadPlugin && !spider.equals(originalSpider)) getLives().forEach(item -> { if (originalSpider.equals(item.getJar())) item.setJar(spider); });')
     planned[live]=lv
+
+    # Recovery pause protects real upstream dynamic plugin entry points, including cached
+    # Python/JS/JAR spiders and local proxy/parser invocation, without changing authentication.
+    baseLoader=file("app/src/main/java/com/fongmi/android/tv/api/loader/BaseLoader.java")
+    bl=baseLoader.read_text();pause=PACKAGE+".LumiBridgePause"
+    for anchor,guard in [
+        ('public Spider getSpider(String key, String api, String ext, String jar) {',f'if (isPy(api)||isJs(api)||isCsp(api)) {pause}.requirePlugin();'),
+        ('public Spider cachedSpider(String key, String api, String ext, String jar) {',f'if ({pause}.paused()) return null;'),
+        ('public Object[] proxy(Map<String, String> params) throws Exception {',f'{pause}.requirePlugin();'),
+        ('public DexClassLoader dex(String jar) {',f'if ({pause}.paused()) return null;'),
+        ('public JSONObject jsonExt(String key, LinkedHashMap<String, String> jxs, String url) throws Throwable {',f'{pause}.requirePlugin();'),
+        ('public JSONObject jsonExtMix(String flag, String key, String name, LinkedHashMap<String, HashMap<String, String>> jxs, String url) throws Throwable {',f'{pause}.requirePlugin();'),
+        ('public void parseJar(String jar, BooleanSupplier recent, boolean preferCached) {\n        if (TextUtils.isEmpty(jar)) return;',f'{pause}.requirePlugin();')
+    ]: bl=edit_once(bl,anchor,anchor+'\n        '+guard)
+    planned[baseLoader]=bl
 
     # Existing source remains the authority; these wrappers only emit bounded metadata.
     jar=file("app/src/main/java/com/fongmi/android/tv/api/loader/JarLoader.java")
@@ -218,6 +233,8 @@ def prepare(root, check=False):
     j=edit_once(j,proxy,f'Method method = recent != null && {pin}.permitted(lumiFixedKeys.get(recent)) ? methods.get(recent) : null;')
     other='filter(e -> !e.getKey().equals(recent)).map(e -> proxyInvoke'
     j=edit_once(j,other,f'filter(e -> !e.getKey().equals(recent)&&{pin}.permitted(lumiFixedKeys.get(e.getKey()))).map(e -> proxyInvoke')
+    beforeExecute='private void load(String key, File file, String sha) {'
+    j=edit_once(j,beforeExecute,beforeExecute+'\n        '+PACKAGE+'.LumiBridgePause.requirePlugin();')
     planned[jar]=j
     artifact=file("app/src/main/java/com/fongmi/android/tv/api/loader/JarArtifact.java")
     art=artifact.read_text()
@@ -279,10 +296,11 @@ def prepare(root, check=False):
     # Preserve the cloud repository's manifest-merge fix.
     m=edit_once(m, 'tools:replace="android:allowBackup"', 'tools:replace="android:allowBackup,android:label"')
     block=f'''        <!-- LumiBridge 0.5 · runtime LAN pairing; no exported service. -->
-        <activity android:name="{PACKAGE}.LumiBridgeActivity" android:exported="true" android:label="LumiBridge">
+        <activity android:name="{PACKAGE}.LumiBridgeActivity" android:exported="true" android:label="LumiBridge" android:screenOrientation="unspecified" android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize">
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /><category android:name="android.intent.category.LEANBACK_LAUNCHER" /></intent-filter>
         </activity>
         <service android:name="{PACKAGE}.LumiBridgeService" android:exported="false" android:foregroundServiceType="connectedDevice" />
+        <receiver android:name="{PACKAGE}.LumiSafeExitReceiver" android:exported="false" />
         <receiver android:name="{PACKAGE}.LumiBootReceiver" android:exported="false">
             <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED" /><action android:name="android.intent.action.MY_PACKAGE_REPLACED" /></intent-filter>
         </receiver>

@@ -46,7 +46,7 @@ public final class LumiSources implements Process {
     }
     public static synchronized boolean upstreamAllowed(IHTTPSession s,String path){
         String raw=s.getRemoteIpAddress();if("127.0.0.1".equals(raw)||"::1".equals(raw)||"0:0:0:0:0:0:0:1".equals(raw)||"::ffff:127.0.0.1".equalsIgnoreCase(raw))return true;
-        if(!LumiBridgeService.active||s.getMethod()!=NanoHTTPD.Method.GET||hasOrigin(s))return false;
+        if(LumiBridgePause.paused()||!LumiBridgeService.active||s.getMethod()!=NanoHTTPD.Method.GET||hasOrigin(s))return false;
         String peer=LumiTrust.ipv4(raw);if(peer.isEmpty())return false;
         String key=peer+" "+path+"?"+(s.getQueryParameterString()==null?"":s.getQueryParameterString());
         Long end=grants.get(key);return end!=null&&SystemClock.elapsedRealtime()<end;
@@ -149,6 +149,7 @@ public final class LumiSources implements Process {
                 +"\n批准后此地址的安卓插件可能在本机运行。请确认来源与电视端一致。";
     }
     static Response change(String url,String token,String signedKey)throws Exception{
+        if(LumiBridgePause.paused())return error(Status.CONFLICT,LumiBridgePause.reason());
         if(signedKey==null?!"legacy".equals(LumiTrust.grant(token))||!LumiTrust.trusted(url,VodConfig.getUrl()):!LumiTrust.stillGranted(token,signedKey))
             return error(Status.FORBIDDEN,signedKey==null?"source_trust_required":"subscription_grant_required");
         if(!SWITCH.tryAcquire())return error(Status.CONFLICT,"busy");
@@ -161,6 +162,7 @@ public final class LumiSources implements Process {
             final LumiTrace.Context correlation=LumiTrace.capture();
             App.post(()->{
                 try(LumiTrace.Scope carried=LumiTrace.carry(correlation)){
+                    if(LumiBridgePause.paused()){result.complete(LumiBridgePause.reason());return;}
                     if(SystemClock.elapsedRealtime()>=deadline){result.complete("load_timeout");return;}
                     if(!LumiBridgeService.active||!LumiTrust.auth(token)){result.complete("not_available");return;}
                     if(signedKey!=null&&!LumiTrust.stillGranted(token,signedKey)){result.complete("subscription_grant_required");return;}
@@ -229,7 +231,7 @@ public final class LumiSources implements Process {
     // Invoked from the service main thread just once per service lifetime. Upstream's own crash guard remains active.
     static void restoreIfEmpty(){
         VodConfig config=VodConfig.get();
-        if(!LumiBridgeService.active||SourceManager.busy()||SWITCH.availablePermits()==0||restoreBusy()
+        if(LumiBridgePause.paused()||!LumiBridgeService.active||SourceManager.busy()||SWITCH.availablePermits()==0||restoreBusy()
                 ||config==null||config.getSites()!=null&&!config.getSites().isEmpty())return;
         restoreUntil=SystemClock.elapsedRealtime()+60000;
         final long owner=restoreUntil;
@@ -278,6 +280,10 @@ public final class LumiSources implements Process {
             if("missing".equals(cap))return error(Status.NOT_FOUND,"not_found");
             // A v2 pairing code alone is insufficient even to fetch or invoke a plugin route.
             if("pending".equals(cap)&&!"status".equals(route))return error(Status.FORBIDDEN,"subscription_grant_required");
+            // Local safety pause cannot be cleared by a paired remote device, even a valid signed switch.
+            // Status, identity/pairing and permission revocation remain accessible.
+            if(LumiBridgePause.paused()&&(siteCall||route.equals("switch")||route.equals("pinCandidate")||route.equals("pinApprove")))
+                return error(Status.CONFLICT,LumiBridgePause.reason());
             if(post&&"switch".equals(route))requestTrace=LumiTrace.request(token,"switch");
             else if(post&&"switchChallenge".equals(route))requestTrace=LumiTrace.request(token,"switch_challenge");
             else if(post&&Arrays.asList("pinCandidate","pinApprove","pinRevoke").contains(route))
@@ -309,7 +315,7 @@ public final class LumiSources implements Process {
             }
             if(!get)return error(Status.METHOD_NOT_ALLOWED,"method");
             if(route.equals("status")){
-                JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.6.0");j.addProperty("build",21);j.addProperty("subscriptionGrant",cap);
+                JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.6.0");j.addProperty("build",22);j.addProperty("subscriptionGrant",cap);
                 SiteDiagnostic site=latestSite;
                 j.addProperty("lastSiteFailure","pending".equals(cap)||site==null||site.config!=v||!site.owner.equals(LumiTrust.enc(LumiTrust.hash(token)))?"":site.problem.detail);
                 if(!"pending".equals(cap)){
@@ -317,6 +323,11 @@ public final class LumiSources implements Process {
                     if(!j.has("tlsDiagnostic")&&site!=null&&site.config==v&&site.owner.equals(LumiTrust.enc(LumiTrust.hash(token)))&&site.problem.tls!=null)j.add("tlsDiagnostic",site.problem.tls);
                     if(!j.has("artifactFallback")&&site!=null&&site.config==v&&site.owner.equals(LumiTrust.enc(LumiTrust.hash(token)))&&site.problem.fallback!=null)j.addProperty("artifactFallback",site.problem.fallback.code);
                     j.add("diagnosticJournal",LumiTrace.journal(token));j.add("diagnosticContext",LumiDiagnostics.deviceContext());
+                    j.addProperty("pluginPaused",LumiBridgePause.paused());
+                    if(LumiBridgePause.paused()){
+                        j.addProperty("jarReady",false);j.addProperty("jarState","failed");
+                        j.addProperty("jarError",LumiBridgePause.reason());j.addProperty("pauseReason",LumiBridgePause.reason());
+                    }
                 }
                 return ok(j);
             }
@@ -334,6 +345,7 @@ public final class LumiSources implements Process {
     private Response siteResponse(VodConfig owner, Site site, Map<String, String> params, String lan, String peer,String token)
             throws InterruptedException {
         try {
+            if(LumiBridgePause.paused())return error(Status.CONFLICT,LumiBridgePause.reason());
             if(!LumiGiteePins.permitted(site.getJar()))return error(Status.CONFLICT,"pin_required");
             JsonElement result = new JsonParser().parse(query(site, params));
             return reply(Status.OK, rewrite(result, lan, peer).toString());
@@ -399,7 +411,7 @@ public final class LumiSources implements Process {
         if (p.containsKey("ids")) return SiteApi.detailContent(key,p.get("ids")).toString();
         if (p.containsKey("wd")) {
             if (!site.isSearchable()) return "{\"list\":[]}";
-            return SiteApi.searchContent(site,p.get("wd"),false,page).toString();
+            return SiteApi.searchContent(site,p.get("wd"),"true".equals(p.get("quick"))&&site.isQuickSearch(),page).toString();
         }
         if (p.containsKey("t")) {
             HashMap<String,String> filters = new HashMap<>();

@@ -94,6 +94,7 @@ final class LumiTrust {
         }
         e.commit();LumiSources.clearGrants();
     }
+    static synchronized void invalidateChallenges(){challenges.clear();}
     static synchronized String challenge(String t){
         String id=deviceId(t);if(!"granted".equals(grantForId(id)))return null;
         long now=SystemClock.elapsedRealtime();
