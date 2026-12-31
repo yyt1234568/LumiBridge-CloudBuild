@@ -17,10 +17,10 @@ import java.math.BigInteger;
 import javax.crypto.*;
 import javax.crypto.spec.SecretKeySpec;
 public final class BridgeContract{
-    int tests;String peer="192.168.1.9",host="192.168.1.4:9978";Map<String,String> headers=new HashMap<>(),params=new HashMap<>();int status;boolean responseClosed;
+    int tests;String peer="192.168.1.9",host="192.168.1.4:9978",rawQuery="file=safe";Map<String,String> headers=new HashMap<>(),params=new HashMap<>();int status;boolean responseClosed;
     void expect(boolean ok,String name){if(!ok)throw new AssertionError(name);tests++;}
     IHTTPSession session(Method method,String body){byte[] bytes=body.getBytes(StandardCharsets.UTF_8);Map<String,String> h=new HashMap<>(headers);h.put("host",host);h.put("content-type","application/json");h.put("content-length",""+bytes.length);InputStream in=new ByteArrayInputStream(bytes);return (IHTTPSession)Proxy.newProxyInstance(getClass().getClassLoader(),new Class[]{IHTTPSession.class},(p,m,a)->{switch(m.getName()){
-        case "getHeaders":return h;case "getInputStream":return in;case "getRemoteIpAddress":return peer;case "getMethod":return method;case "getParms":return params;case "getQueryParameterString":return "file=safe";default:throw new AssertionError(m);}});}
+        case "getHeaders":return h;case "getInputStream":return in;case "getRemoteIpAddress":return peer;case "getMethod":return method;case "getParms":return params;case "getQueryParameterString":return rawQuery;default:throw new AssertionError(m);}});}
     JsonObject request(Method m,String path,String body)throws Exception{Response r=new LumiSources().doResponse(session(m,body),path,null);status=r.getStatus().getRequestStatus();responseClosed=r.isCloseConnection();InputStream in=r.getData();ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] buf=new byte[128];int n;while((n=in.read(buf))>=0)out.write(buf,0,n);r.close();return new JsonParser().parse(out.toString("UTF-8")).getAsJsonObject();}
     String pair(String c)throws Exception{return request(Method.POST,"/lumi/pair","{\"code\":\""+c+"\",\"deviceName\":\"QA TV\"}").get("token").getAsString();}
     private static KeyPair keyPair()throws Exception{
@@ -92,9 +92,24 @@ public final class BridgeContract{
         java.lang.reflect.Field clock=android.os.SystemClock.class.getField("offset");
         long old=clock.getLong(null);clock.setLong(null,old+60001);
         request(Method.POST,path+"switch",expiring.toString());expect(status==403&&SourceManager.changes==baseline+2,"signed challenge expires");
+        // Explicit reload is a separate signed domain, current source only, never an automatic switch.
+        String current=VodConfig.getUrl(),reloadNonce=nonce(token);int beforeReload=SourceManager.reloads;
+        JsonObject reload=signed(key,token,reloadNonce,current);
+        request(Method.POST,path+"reload",reload.toString());expect(status==403&&SourceManager.reloads==beforeReload,"switch signature cannot authorize fresh reload");
+        reload.addProperty("signature",sign(key,"LumiBridge-reload-v2\n"+LumiTrust.enc(LumiTrust.hash(token))+"\n"+reloadNonce+"\n"+LumiTrust.enc(LumiTrust.hash(current))));
+        request(Method.POST,path+"switch",reload.toString());expect(status==403&&SourceManager.reloads==beforeReload,"reload signature cannot authorize switch");
+        request(Method.POST,path+"reload",reload.toString());expect(status==200&&SourceManager.reloads==beforeReload+1&&current.equals(SourceManager.lastSavedURL),"manual fresh reload invokes actual official reload path");
+        request(Method.POST,path+"reload",reload.toString());expect(status==403&&SourceManager.reloads==beforeReload+1,"reload replay refused");
+        request(Method.POST,path+"reload",signed(key,token,nonce(token),u2).toString());expect(status==409&&SourceManager.reloads==beforeReload+1,"fresh reload cannot switch configuration");
+        String failNonce=nonce(token);JsonObject failing=signed(key,token,failNonce,current);
+        failing.addProperty("signature",sign(key,"LumiBridge-reload-v2\n"+LumiTrust.enc(LumiTrust.hash(token))+"\n"+failNonce+"\n"+LumiTrust.enc(LumiTrust.hash(current))));
+        SourceManager.failReload=true;
+        try{request(Method.POST,path+"reload",failing.toString());expect(status==409&&current.equals(VodConfig.getUrl())&&LumiTrust.auth(token),"failed reload preserves existing active source and pairing");}
+        finally{SourceManager.failReload=false;}
+        dynamicLive(token,legacyToken);
         JsonObject signedBeforeRevoke=signed(key,token,nonce(token),u);
         LumiTrust.revoke(id);
-        request(Method.POST,path+"switch",signedBeforeRevoke.toString());expect(status==404&&SourceManager.changes==baseline+2,"revocation denies issued challenge");
+        request(Method.POST,path+"switch",signedBeforeRevoke.toString());expect(status==404&&SourceManager.changes==baseline+3,"revocation denies issued challenge");
         expect(!LumiTrust.auth(token)&&!LumiTrust.grantLocal(id,pk),"revocation removes permission");
         LumiTrust.refresh();req=pairing(key,LumiTrust.display(),name);
         pairing=request(Method.POST,"/lumi/pair",req.toString());String pendingToken=pairing.get("token").getAsString();
@@ -109,6 +124,60 @@ public final class BridgeContract{
         java.lang.reflect.Field map=LumiTrust.class.getDeclaredField("pending");map.setAccessible(true);((Map<?,?>)map.get(null)).clear();
         expect(!LumiTrust.auth(unfinished),"unfinished pairing cannot survive restart as legacy");
         clock.setLong(null,old);
+    }
+    private void dynamicLive(String token,String legacy)throws Exception{
+        java.util.concurrent.CountDownLatch entered=new java.util.concurrent.CountDownLatch(1),release=new java.util.concurrent.CountDownLatch(1);
+        try{
+            try{LumiLiveBridge.boundedWork(()->{entered.countDown();for(;;)try{release.await();break;}catch(InterruptedException ignored){}return "fixture";},500,"fixture-ignores-interrupt");throw new AssertionError("live timeout ignored");}
+            catch(IOException timeout){expect("live_load_timeout".equals(LumiSources.pluginError(timeout))&&entered.getCount()==0&&LumiLiveBridge.pending(),"live timeout returns but still gates source mutation while actual worker holds plugin");}
+            try{LumiLiveBridge.boundedWork(()->"should-not-enter",100,"fixture-busy");throw new AssertionError("second live call");}
+            catch(IOException busy){expect("busy".equals(LumiSources.pluginError(busy)),"timed-out actual worker prevents overlapping plugin operation");}
+        }finally{release.countDown();}
+        long stop=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(2);
+        while(LumiLiveBridge.pending()&&System.nanoTime()<stop)Thread.sleep(5);
+        expect(!LumiLiveBridge.pending(),"live worker gate clears only after actual exit");
+        String path="/lumi/"+token+"/";String priorHash=com.fongmi.android.tv.api.loader.BaseLoader.hash;
+        com.fongmi.android.tv.api.config.LiveConfig.override="https://unrelated.invalid/other";
+        expect(request(Method.GET,path+"config","").getAsJsonArray("lives").size()==0,"independent Android live configuration never exported in another subscription");
+        com.fongmi.android.tv.api.config.LiveConfig.override=null;com.fongmi.android.tv.api.config.LiveConfig.dynamic=true;
+        try{
+            com.fongmi.android.tv.api.loader.BaseLoader.hash=null;
+            JsonObject cfg=request(Method.GET,path+"config","");String source=cfg.get("sourceId").getAsString();
+            JsonObject row=cfg.getAsJsonArray("lives").get(1).getAsJsonObject();String id=row.get("bridgeLiveId").getAsString();
+            String route=path+row.get("url").getAsString().substring(2);
+            expect(row.get("bridgeDynamic").getAsBoolean()&&!row.get("bridgeLiveAvailable").getAsBoolean()&&id.matches("[A-Za-z0-9_-]{43}")&&!row.toString().contains("private-fixture-ext")&&!row.toString().contains("fixture.jar")&&!row.toString().contains("live-input"),"dynamic manifest contains only scoped alias/capability, not plugin declarations");
+            request(Method.GET,route,"");expect(status==409&&com.github.catvod.crawler.Spider.lastLive==null,"unloaded plugin never downloaded or invoked");
+            com.fongmi.android.tv.api.loader.BaseLoader.hash=String.join("",Collections.nCopies(64,"a"));
+            request(Method.GET,"/lumi/"+legacy+"/"+route.substring(path.length()),"");expect(status==403,"legacy paired bearer lacks explicit dynamic-live control grant");
+            params.clear();params.put("source","mismatch");request(Method.GET,route,"");expect(status==409,"wrong source cannot invoke dynamic live");
+            params.clear();JsonObject result=request(Method.GET,route,"");
+            JsonArray groups=result.getAsJsonArray("groups");
+            expect(status==200&&groups.size()==1&&groups.get(0).getAsJsonObject().getAsJsonArray("channels").size()==3&&"https://fixture.invalid/live-input".equals(com.github.catvod.crawler.Spider.lastLive),"explicit loaded plugin official live text parsing; protected/favorite groups omitted");
+            JsonArray channels=groups.get(0).getAsJsonObject().getAsJsonArray("channels");
+            JsonObject normal=channels.get(0).getAsJsonObject(),drm=channels.get(1).getAsJsonObject(),interaction=channels.get(2).getAsJsonObject();
+            expect(normal.get("bridgeLineCount").getAsInt()==2&&normal.getAsJsonArray("bridgeLines").size()==2&&normal.getAsJsonArray("urls").size()==1,"actual line indexes and no unscoped loopback playlist URL");
+            expect(drm.get("drmRequired").getAsBoolean()&&drm.getAsJsonArray("urls").size()==0&&interaction.get("interactiveRequired").getAsBoolean(),"protected media and interactive scripts not exported as playable URL");
+            params.put("channel",normal.get("bridgeChannelId").getAsString());params.put("line","0");
+            JsonObject line0=request(Method.GET,route,"");
+            expect(status==200&&line0.get("url").getAsString().equals("https://media.invalid/live0.m3u8")&&com.fongmi.android.tv.api.LiveApi.lastLine==0,"actual official Channel selected index and Source.fetch route");
+            params.put("line","1");JsonObject line1=request(Method.GET,route,"");
+            expect(status==200&&line1.get("url").getAsString().equals("http://"+host+"/proxy?file=scoped-live")&&com.fongmi.android.tv.api.LiveApi.lastLine==1,"selected official loopback line rewritten as authorized source-bound media grant");
+            String oldQuery=rawQuery;rawQuery="file=scoped-live";
+            try{
+                expect(LumiSources.upstreamAllowed(session(Method.GET,""),"/proxy")&&LumiSources.boundLiveProxy()!=null,"local proxy context bound to exact dynamic source");
+                LumiLiveBridge.ProxyBinding binding=LumiSources.boundLiveProxy();Map<String,String> merged=new HashMap<>();merged.put("do","fixture");
+                Map<String,String> injected=new HashMap<>();injected.put("do","wrong");injected.put("Range","bytes=0-9");binding.mediaHeaders(merged,injected);
+                expect("fixture".equals(merged.get("do"))&&"bytes=0-9".equals(merged.get("Range")),"bound proxy only accepts media header whitelist and no query override");
+                expect("fixture-live-proxy".equals(binding.proxy(merged)[0])&&"fixture.jar".equals(com.fongmi.android.tv.api.loader.BaseLoader.lastJar),"exact static/dynamic live package route rather than global recent");
+                LumiSources.clearProxyContext();expect(LumiSources.boundLiveProxy()==null,"request-local proxy context cleared");
+                rawQuery="file=other";expect(!LumiSources.upstreamAllowed(session(Method.GET,""),"/proxy"),"unissued live proxy query denied");
+            }finally{rawQuery=oldQuery;LumiSources.clearProxyContext();}
+            params.put("channel",drm.get("bridgeChannelId").getAsString());params.put("line","0");request(Method.GET,route,"");
+            expect(status==409&&com.fongmi.android.tv.api.LiveApi.lastLine==1,"DRM refused before actual extractor");
+            params.put("channel",interaction.get("bridgeChannelId").getAsString());request(Method.GET,route,"");expect(status==409,"interactive live requires Android user operation");
+            params.put("channel",normal.get("bridgeChannelId").getAsString());params.put("line","2");request(Method.GET,route,"");expect(status==409,"unknown live line refused");
+            params.put("line","0");LumiSources.clearGrants();request(Method.GET,route,"");expect(status==409,"stale snapshot cannot play after source/grant reset");
+        }finally{params.clear();com.fongmi.android.tv.api.config.LiveConfig.override=null;com.fongmi.android.tv.api.config.LiveConfig.dynamic=false;com.fongmi.android.tv.api.loader.BaseLoader.hash=priorHash;LumiSources.clearGrants();}
     }
     private void transportEvidence()throws Exception{
         // Public synthetic certificate generated offline. No network and no corresponding private key in the package.
@@ -495,6 +564,7 @@ public final class BridgeContract{
         JsonObject cfg=request(Method.GET,path+"config","");expect(cfg.has("lives")&&cfg.has("rules")&&cfg.has("parses"),"config fields");
         JsonArray liveGroups=cfg.getAsJsonArray("lives").get(0).getAsJsonObject().getAsJsonArray("groups");expect(liveGroups.size()==1,"protected and local favorites groups not published");expect(liveGroups.get(0).getAsJsonObject().getAsJsonArray("channels").get(0).getAsJsonObject().getAsJsonArray("urls").size()==1,"inline playable channel");
         JsonObject row=cfg.getAsJsonArray("sites").get(0).getAsJsonObject();expect(row.get("type").getAsInt()==4,"type 3 -> 4");
+        expect(row.get("danmaku").getAsInt()==1&&row.getAsJsonObject("style").get("type").getAsString().equals("rect"),"official site danmaku and style capability");
         expect(row.get("quickSearch").getAsInt()==0&&row.get("changeable").getAsInt()==0&&row.get("indexs").getAsInt()==1&&row.get("timeout").getAsInt()==13,"actual bridge site capabilities and millis to seconds");
         JsonArray cats=row.getAsJsonArray("categories");
         expect(cats.size()==2&&cats.get(0).getAsString().equals("电影")&&cats.get(1).getAsString().equals("电视剧"),"ordered site categories sanitized and duplicates removed");
@@ -531,7 +601,7 @@ public final class BridgeContract{
         JsonObject cleaned=LumiSources.playbackHeaders(injected);expect(cleaned.entrySet().size()==1&&cleaned.get("Accept-Language").getAsString().equals("fr"),"injected oversized duplicate header inputs fail safely");
         // v24 parser manifest, quality selection, actual card metadata and explicit refusal boundaries.
         JsonObject capability=cfg.getAsJsonObject("bridgeCapabilities");
-        expect(capability.get("version").getAsInt()==24&&capability.get("multiQuality").getAsBoolean()&&!capability.get("webParser").getAsBoolean(),"truthful parser/media capability contract");
+        expect(capability.get("version").getAsInt()==26&&capability.get("multiQuality").getAsBoolean()&&!capability.get("webParser").getAsBoolean(),"truthful parser/media capability contract");
         JsonArray parsers=cfg.getAsJsonArray("parses");expect(parsers.size()==5,"all official parser types represented");
         for(JsonElement e:parsers){JsonObject parser=e.getAsJsonObject();expect(parser.get("bridgeParserId").getAsString().matches("[A-Za-z0-9_-]{43}")&&!parser.has("url")&&!parser.has("header"),"source-bound parser id without address or authentication");}
         String webParser=parsers.get(0).getAsJsonObject().get("bridgeParserId").getAsString();
@@ -546,9 +616,38 @@ public final class BridgeContract{
         params.remove("parserId");params.put("quality","1");JsonObject alternate=request(Method.GET,site,"");
         expect(status==200&&alternate.get("qualityIndex").getAsInt()==1&&alternate.getAsJsonArray("qualities").size()==2&&alternate.get("url").getAsString().equals("https://media.invalid/other.mp4"),"explicit original quality selected before extraction");
         expect(!alternate.getAsJsonArray("qualities").toString().contains("https")&&!alternate.getAsJsonArray("qualities").toString().contains("proxy"),"only quality labels and indexes exported");
+        expect(alternate.getAsJsonArray("danmaku").size()==2&&!alternate.getAsJsonArray("danmaku").toString().contains("private.invalid")&&!alternate.getAsJsonArray("danmaku").toString().contains("file:"),"actual authorized danmaku URL candidates ordered/deduplicated, no URL-as-name or illegal scheme");
         expect(alternate.get("position").getAsLong()==1234L&&alternate.get("format").getAsString().equals("video/mp4")&&alternate.getAsJsonArray("subs").get(0).getAsJsonObject().get("flag").getAsInt()==2,"official start position, format and subtitle flags");
         params.put("quality","2");JsonObject missingQuality=request(Method.GET,site,"");
         expect(status==409&&"quality_unavailable".equals(missingQuality.get("error").getAsString()),"unavailable quality explicitly refused");
+        params.remove("quality");params.put("play","fixture");params.put("flag","fixture-vip");
+        List<String> flags=VodConfig.flags;
+        com.fongmi.android.tv.bean.Parse preferred=VodConfig.get().getParses().get(2);
+        flags.add("fixture-vip");preferred.getExt().flags.add("fixture-vip");
+        try{
+            JsonObject hints=request(Method.GET,path+"config","");String preferredId=hints.getAsJsonArray("parses").get(2).getAsJsonObject().get("bridgeParserId").getAsString();
+            JsonObject match=request(Method.GET,site,"");
+            expect(status==200&&match.get("parse").getAsInt()==1&&match.get("url").getAsString().isEmpty()&&"configured_flag_parse_required".equals(match.get("parseReason").getAsString())&&preferredId.equals(match.getAsJsonArray("parserCandidateIds").get(0).getAsString()),"official isUseParse flag match: no URL before explicit parser selection, prioritized exact config ID");
+            params.put("flag","other");JsonObject unmatched=request(Method.GET,site,"");
+            expect(unmatched.get("parse").getAsInt()==0&&!unmatched.get("url").getAsString().isEmpty(),"unmatched flag stays direct");
+            params.put("flag","fixture-vip");params.put("play","fixture-play-prefix");JsonObject prefixed=request(Method.GET,site,"");
+            expect(prefixed.get("parse").getAsInt()==0,"nonempty playUrl does not trigger config flag parse alone");
+            params.put("flag","other");params.put("play","fixture-jx");JsonObject jx=request(Method.GET,site,"");
+            expect(jx.get("parse").getAsInt()==1&&"provider_parse_required".equals(jx.get("parseReason").getAsString())&&jx.get("url").getAsString().isEmpty(),"jx1 remains explicit parse requirement");
+            params.put("play","fixture-named-parser");JsonObject named=request(Method.GET,site,"");
+            expect(named.getAsJsonArray("parserCandidateIds").size()==1&&"provider_parser_required".equals(named.get("parseReason").getAsString()),"provider explicit parse:name constrains valid user choices");
+            params.put("parserId",preferredId);JsonObject wrongParser=request(Method.GET,site,"");
+            expect(status==409&&"parser_provider_selected".equals(wrongParser.get("error").getAsString()),"wrong configured parser cannot override provider explicit selection");
+            params.remove("parserId");params.put("play","fixture-unknown-parser");JsonObject unknown=request(Method.GET,site,"");
+            expect(unknown.getAsJsonArray("parserCandidateIds").size()==0&&"provider_parser_unconfigured".equals(unknown.get("parseReason").getAsString())&&!unknown.toString().contains("private.invalid"),"undeclared inline parser is not exposed/executed");
+            params.put("play","fixture");params.put("flag","fixture-vip");params.put("parserId",preferredId);
+            String prior=com.fongmi.android.tv.api.loader.BaseLoader.hash;
+            try{com.fongmi.android.tv.api.loader.BaseLoader.hash="fixture-verified";
+                JsonObject resolved=request(Method.GET,site,"");JsonArray comments=resolved.getAsJsonArray("danmaku");
+                expect(status==200&&resolved.get("parse").getAsInt()==0&&!resolved.get("url").getAsString().isEmpty(),"actual explicit parser resolves required flag");
+                expect(comments.size()==3&&comments.get(0).getAsJsonObject().getAsJsonArray("origins").size()==2&&"parser".equals(comments.get(2).getAsJsonObject().get("origin").getAsString())&&!comments.toString().contains("127.0.0.1"),"parser and source candidates merge, provenance retained, no local parser URL leakage");
+            }finally{com.fongmi.android.tv.api.loader.BaseLoader.hash=prior;}
+        }finally{flags.remove("fixture-vip");preferred.getExt().flags.remove("fixture-vip");params.clear();}
         params.remove("quality");params.put("play","fixture-drm");JsonObject drm=request(Method.GET,site,"");
         expect(status==409&&drm.get("drmRequired").getAsBoolean()&&!drm.has("url"),"DRM not bypassed or misreported as direct media");
         params.clear();params.put("ids","fixture-folder");JsonObject folder=request(Method.GET,site,"").getAsJsonArray("list").get(0).getAsJsonObject();
@@ -570,10 +669,10 @@ public final class BridgeContract{
         LumiRemoteParser.Fetcher fake=(target,headers,ms)->{
             hits[0]++;expect(target.toString().equals("https://parser.invalid/jx?url=https://video.invalid/p")&&ms>0&&ms<=15000,"official JSON URL composition with bounded strict fetch interface");
             expect(!headers.containsKey("Cookie")&&!headers.containsKey("Authorization")&&headers.get("User-Agent").equals("Fixture"),"source credentials never sent to parser");
-            JsonObject rr=new JsonObject();JsonObject nested=new JsonObject();nested.addProperty("url","https://media.invalid/parsed.mp4");rr.add("data",nested);rr.addProperty("Cookie","explicit-media");return rr;
+            JsonObject rr=new JsonObject();JsonObject nested=new JsonObject();nested.addProperty("url","https://media.invalid/parsed.mp4");nested.addProperty("danmaku","https://comments.invalid/parser-one");rr.add("data",nested);rr.addProperty("Cookie","explicit-media");return rr;
         };
         LumiRemoteParser.Resolved json=LumiRemoteParser.json(jsonParser,"https://video.invalid/p",sourceHeaders,15000,fake);
-        expect(json.url.equals("https://media.invalid/parsed.mp4")&&json.headers.get("Cookie").equals("explicit-media"),"type1 nested data URL and explicit media header");
+        expect(json.url.equals("https://media.invalid/parsed.mp4")&&json.headers.get("Cookie").equals("explicit-media")&&json.comments.size()==1&&"parser".equals(json.comments.get(0).getAsJsonObject().get("origin").getAsString()),"type1 nested data URL and explicit media header");
         LumiRemoteParser.Resolved raced=LumiRemoteParser.superJson(Arrays.asList(VodConfig.get().getParses().get(0),jsonParser),"https://video.invalid/p",sourceHeaders,fake);
         expect(raced.url.equals(json.url)&&hits[0]==2,"type4 only evaluates official JSON candidate; no WebView");
         try{LumiRemoteParser.json(new com.fongmi.android.tv.bean.Parse(1,"insecure","http://parser.invalid/?url="),"https://video.invalid/p",sourceHeaders,15000,fake);throw new AssertionError("plaintext parser");}

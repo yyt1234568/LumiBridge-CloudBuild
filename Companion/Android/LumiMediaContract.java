@@ -58,6 +58,63 @@ public final class LumiMediaContract {
               u.getHost()!=null&&u.getRawUserInfo()==null&&u.getPort()!=0&&u.getPort()<=65535;
         }catch(IllegalArgumentException malformed){return false;}
     }
+    static JsonObject style(Style style){
+        JsonObject item=new JsonObject();String type=style==null?"rect":style.getType();
+        if(!Arrays.asList("rect","oval","list").contains(type))type="rect";
+        float ratio=style==null?0.75f:style.getRatio();
+        item.addProperty("type",type);item.addProperty("ratio",Float.isNaN(ratio)||Float.isInfinite(ratio)||ratio<0.1f||ratio>4f?0.75f:ratio);
+        return item;
+    }
+    private static void comment(JsonArray items,Set<String> urls,String name,String url,String origin){
+        if(items.size()>=128||!httpMedia(url)||url.length()>8192||!urls.add(url))return;
+        JsonObject row=new JsonObject();row.addProperty("url",url);row.addProperty("name",label(name,"弹幕 "+(items.size()+1),128));
+        row.addProperty("origin",origin);JsonArray origins=new JsonArray();origins.add(new JsonPrimitive(origin));row.add("origins",origins);items.add(row);
+    }
+    static JsonArray comments(Result result){return comments(result,"source");}
+    static JsonArray comments(Result result,String origin){
+        JsonArray items=new JsonArray();Set<String> urls=new LinkedHashSet<>();
+        if(result.getDanmaku()!=null)for(Danmaku d:result.getDanmaku()){
+            if(d==null||"parser".equals(origin)&&!LumiRemoteParser.publicMedia(d.getUrl()))continue;
+            comment(items,urls,d.isNamed()?d.getName():"",d.getUrl(),origin);
+        }
+        return items;
+    }
+    // The actual official DanmakuAdapter accepts an array, a JSON-array string,
+    // or a direct URL string. Only resulting URL/name values are interoperable.
+    static JsonArray parserComments(JsonElement raw){
+        JsonArray items=new JsonArray();Set<String> urls=new LinkedHashSet<>();
+        if(raw==null||raw.isJsonNull())return items;
+        try{
+            if(raw.isJsonPrimitive()&&raw.getAsJsonPrimitive().isString()){
+                String text=raw.getAsString().trim();
+                if(text.startsWith("[")){
+                    if(text.length()>1024*1024)return items;
+                    raw=LumiRemoteParser.checkedJson("{\"items\":"+text+"}").get("items");
+                }else{if(LumiRemoteParser.publicMedia(text))comment(items,urls,"",text,"parser");return items;}
+            }
+            if(raw.isJsonArray())for(JsonElement e:raw.getAsJsonArray()){
+                if(e==null||!e.isJsonObject())continue;
+                JsonObject row=e.getAsJsonObject();JsonElement v=row.get("url"),n=row.get("name");
+                if(v==null||!v.isJsonPrimitive()||!v.getAsJsonPrimitive().isString())continue;
+                String url=v.getAsString();
+                if(!LumiRemoteParser.publicMedia(url))continue;
+                comment(items,urls,n!=null&&n.isJsonPrimitive()&&n.getAsJsonPrimitive().isString()?n.getAsString():"",url,"parser");
+            }
+        }catch(Exception malformed){/* Optional parser metadata must not discard a valid media result. */}
+        return items;
+    }
+    static JsonArray mergeComments(JsonArray... lists){
+        Map<String,JsonObject> merged=new LinkedHashMap<>();
+        for(JsonArray list:lists)if(list!=null)for(JsonElement e:list){
+            if(e==null||!e.isJsonObject())continue;JsonObject row=e.getAsJsonObject();String url=row.get("url").getAsString();
+            JsonObject existing=merged.get(url);
+            if(existing==null){if(merged.size()<128)merged.put(url,row);continue;}
+            JsonArray origins=existing.getAsJsonArray("origins");String origin=row.get("origin").getAsString();
+            boolean has=false;for(JsonElement value:origins)if(origin.equals(value.getAsString()))has=true;
+            if(!has)origins.add(new JsonPrimitive(origin));
+        }
+        JsonArray out=new JsonArray();for(JsonObject row:merged.values())out.add(row);return out;
+    }
     static void cards(Result result,JsonObject item)throws IOException{
         JsonElement e=item.get("list");
         List<Vod> vods=result.getList();
@@ -67,7 +124,7 @@ public final class LumiMediaContract {
             Vod vod=vods.get(i);JsonObject row=e.getAsJsonArray().get(i).getAsJsonObject();JsonObject card=new JsonObject();
             card.addProperty("kind",vod.isAction()?"action":vod.isFolder()?"folder":"video");
             // An executable action command is never an interoperable remote card identifier.
-            row.remove("action");
+            row.remove("action");row.remove("site");
             if(vod.isAction()){
                 // A provider sometimes duplicates the command in its card ID or legacy playlist.
                 // The receiver needs only a presentation row, not an executable command.

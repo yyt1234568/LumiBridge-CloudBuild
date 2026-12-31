@@ -1,4 +1,4 @@
-# LumiBridge 0.7.0（Build 25）：安卓电视解析节点
+# LumiBridge 0.7.1（Build 26）：安卓电视解析节点
 
 本目录是 [LuckyWDGS/YingShiCang](https://github.com/LuckyWDGS/YingShiCang) 的 **独立 TV 安装包源码补丁**，不是原版 APK 自带的服务。包名 `com.lumi.bridge.tv`，Java 命名空间保持上游兼容。不会覆盖原影视仓，不需要 Google 服务、root 或实体 Apple TV。针对可安装兼容 Android APK 的 ARM 电视或电视盒子；电视品牌名称本身不代表其系统开放 APK 或一定允许后台运行。
 
@@ -148,3 +148,20 @@ JSON 中包含回环 URL 的字段统一把本机 `127.0.0.1` / `localhost` 的�
 - 保留 App.post 主线程调度及移除回调语义，远程请求的诊断上下文通过实际官方 spider call、主线程调度和扩展解析 worker 传播。单纯查找 Activity 不等于必须验证或登录；只有明确请求本机前台操作或实际匹配的窗口上下文错误时才返回既有 TV24 的 parser_interactive_required，不返回虚假媒体成功。普通非UI调用继续运行。
 - 远程 playerContent 禁止上游 CloudLoginChooser 的自动窗口处理、DriveLogins 本机提示与 LoginWait 延长预算，改为正常有界 spiderCall；官方用户明确本机模式保持原流程。离开本机时逐帧/失焦观察立即停止，不扫描随后管理页窗口。普通通知不误标交互需求。
 - 已批准来源内的未知 JAR 是同 Android UID 的外部程序，仍可能绕开官方 App API 自持 Activity 或自行启动界面；此补丁隔离已确认的官方入口，不承诺拦截任何第三方自定义系统窗口，不绕过验证。若仍出现窗口，使用独立安全退出面板；进一步进程隔离是独立工程，不能冒充已实现。
+
+
+### 0.7.1（Build 26）：完整桥接方法补齐
+
+- 共享直播仅当官方 LiveConfig.getUrl 与当前 VodConfig.getUrl 严格相等才导出，避免 Android 独立直播误混。动态直播只展示源绑定的匿名 capability；用户显式选择并由已授予订阅控制的配对设备调用，使用已经验证加载的 JAR 的真实 liveContent 和官方 LiveParser 格式解析临时副本，不下载新包、不变更本机收藏或密码保护。未知/未加载/不支持插件明确拒绝。
+- 动态频道短时配对设备/源/快照绑定，真实线路编号与格式；显式选择频道及原线路索引后用官方 LiveApi.getUrl 处理该频道，返回实际地址及允许的播放头。DRM、需本机点击/验证、未知协议拒绝，不生成许可证或直接暴露未合法解析的媒体；可显式采用已配置解析器。倒计时/超时若底层插件仍未结束，拒绝再次调用及切源直到实际结束。
+- 动态直播由上游生成的本地 /proxy 地址，绑定当前已授予配对身份、精确共享直播声明、已加载 JAR 和配置修订号；原有授权 peer/path/query 不变。上游 Proxy 的实际 worker 只用绑定的 JAR 专属 static proxy 或该 live 的实际 siteKey Spider proxy；不走易串台的全局 recent/其他包。过期、冲突、错误源、未授权子请求拒绝。没有扩大本地代理路径范围或任意转发。
+- 明确刷新当前订阅新增独立签名 /reload 动作，复用 one-use challenge 且只接受精确当前URL，真正调用官方 SourceManager.reload；签名switch与reload互不能替代。自动同步仍用activate；上游失败回滚不清配对/固定批准。
+- site danmaku/Style、解析 ext.flag、实际 Result 的安全弹幕候选/分页计数和动态频道格式/DRM/线路信息补齐。移除不属于目录展示的原执行命令、诊断消息、嵌入站点私有配置。仅当实际HTTPS、指定解析类型与合法JAR条件成立才声明可用；需要用户本机交互仍显示边界。
+- 已验证初始URL至所选媒体接口的合成闭环；实体 Android/HarmonyOS/Apple TV、真实插件、实际直播媒体与提供方授权结果未实测。下层第三方JAR的内部网络和认证行为不由桥接改写；没有绕过TLS/登录/DRM或模拟验证码。未发行其他同号二进制。
+
+
+#### 独立 P1 核对结果
+
+- 真实上游 Result.needParse 与 isUseParse 双判定：配置 flags 命中且 playUrl 空、配置有解析器时，即使 parse/jx=0 也要求解析。状态 parse=1、固定 parseReason、当前 source 的 parserCandidateIds；没有用户明确选择时不返回未解析媒体URL/头。指定 parse:name / json:URL 只允许确实匹配已配置候选；不向电视暴露未配置的解析器地址。
+- 解析器真实返回的 danmaku 字段按官方 DanmakuAdapter 的 URL字符串、JSON数组/数组字符串处理；与原 Result 候选按实际 URL 合并，行 origin 与 origins 保留来源。外部解析输出不接受显式私网/本地地址，不向未配置陌生服务自动发送标题，也不转交媒体原 Cookie。DNS域名本身的解析地址没有额外绑定验证；安全声明不等于完整SSRF防护。
+- Android 逐方法独立矩阵在相邻审核目录，29 个上游实际核心类、716个公共方法/重载定位。它不把每个 Android setter、Parcel 或内部生命周期函数冒充需外发的用户功能。实体设备、外部源和未支持条件由独立验收报告记录。

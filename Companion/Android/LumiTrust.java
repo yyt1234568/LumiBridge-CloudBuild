@@ -121,6 +121,16 @@ final class LumiTrust {
         if(!LumiSignatures.verifies(key,message,signature))return null;
         issued.remove(nonce);return key;
     }
+    /** Explicit fresh reload is distinct from automatic subscription synchronization. */
+    static synchronized String signedReload(String t,String nonce,String url,String signature){
+        String id=deviceId(t);
+        if(!"granted".equals(grantForId(id))||nonce==null||!nonce.matches("[0-9a-f]{32}"))return null;
+        Map<String,Long> issued=challenges.get(id);if(issued==null)return null;
+        Long expiresAt=issued.get(nonce);if(expiresAt==null||expiresAt<=SystemClock.elapsedRealtime()){issued.remove(nonce);return null;}
+        String key=keyFor(id),message="LumiBridge-reload-v2\n"+id+"\n"+nonce+"\n"+enc(hash(url));
+        if(!LumiSignatures.verifies(key,message,signature))return null;
+        issued.remove(nonce);return key;
+    }
     /** Separate domain and action. Nonces are one-use across switch and pin operations. */
     static synchronized String signedPin(String t,String nonce,String action,String source,String declaration,String commit,String blob,int size,String signature){
         String id=deviceId(t);

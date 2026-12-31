@@ -8,7 +8,7 @@ import os
 
 HERE = Path(__file__).resolve().parent
 PACKAGE = "com.fongmi.android.tv.server.process"
-NAMES = ["LumiUiBoundary","LumiRecoveryState","LumiRecoveryActivity","LumiMediaContract","LumiRemoteParser","LumiPlayerEvidence","LumiBridgePause","LumiSafeExitReceiver","LumiBridgeOrientation","LumiVerificationWindow","LumiGiteePins", "LumiGiteeFallback", "LumiGiteeHttp", "LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
+NAMES = ["LumiLiveBridge","LumiUiBoundary","LumiRecoveryState","LumiRecoveryActivity","LumiMediaContract","LumiRemoteParser","LumiPlayerEvidence","LumiBridgePause","LumiSafeExitReceiver","LumiBridgeOrientation","LumiVerificationWindow","LumiGiteePins", "LumiGiteeFallback", "LumiGiteeHttp", "LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
 
 def edit_once(text, old, new):
     if text.count(new) == 1: return text
@@ -64,7 +64,21 @@ def prepare(root, check=False):
     # Must run before NanoHTTPD.parseBody(), so untrusted inputs cannot allocate/spool an
     # unbounded body and origin/token guards precede any upstream configuration operations.
     n=edit_once(n,anchor,'if (url.startsWith("/lumi/")) return new '+PACKAGE+'.LumiSources().doResponse(session, url, java.util.Collections.emptyMap());\n        if (!'+PACKAGE+'.LumiSources.upstreamAllowed(session, url)) return error(Response.Status.FORBIDDEN, "Denied");\n        '+anchor)
+    # Bind authorized local live proxy grants to this exact request before dispatch;
+    # clear even on exceptional exits, because NanoHTTPD may reuse worker threads.
+    serve='public Response serve(IHTTPSession session) {'
+    n=edit_once(n,serve,serve+"\n        try{return lumiServe(session);}finally{"+PACKAGE+".LumiSources.clearProxyContext();}\n    }\n    private Response lumiServe(IHTTPSession session){")
     planned[nano]=n
+    proxyProcess=file("app/src/main/java/com/fongmi/android/tv/server/process/Proxy.java")
+    pp=proxyProcess.read_text()
+    pp=edit_once(pp,"Map<String, String> params = new java.util.HashMap<>(session.getParms());\n            params.putAll(session.getHeaders());\n            params.putAll(files);",
+        "Map<String,String> params=new java.util.HashMap<>(session.getParms());\n            "+PACKAGE+".LumiLiveBridge.ProxyBinding live="+PACKAGE+".LumiSources.boundLiveProxy();\n            if(live==null){params.putAll(session.getHeaders());params.putAll(files);}else live.mediaHeaders(params,session.getHeaders());")
+    pp=edit_once(pp,"return createResponse(BaseLoader.get().proxy(params));","return createResponse(live==null?BaseLoader.get().proxy(params):live.proxy(params));")
+    # Never repeat raw third-party exception messages in bridge-created media errors.
+    pp=edit_once(pp,"} catch (Throwable e) {\n            e.printStackTrace();\n            return Nano.error(Objects.toString(e.getMessage(), e.toString()));",
+        "} catch (Throwable e) {\n            if("+PACKAGE+".LumiSources.boundLiveProxy()!=null)return Nano.error(Objects.toString(\"Live source proxy unavailable\"));\n            e.printStackTrace();\n            return Nano.error(Objects.toString(e.getMessage(), e.toString()));")
+    planned[proxyProcess]=pp
+
     # Observe exactly the production warmup exception before upstream intentionally swallows it.
     vod=file("app/src/main/java/com/fongmi/android/tv/api/config/VodConfig.java")
     v=vod.read_text()
@@ -100,6 +114,20 @@ def prepare(root, check=False):
     liveSites='setLives(Json.safeListElement(object, "lives").stream().map(e -> Live.objectFrom(e, spider)).distinct().collect(Collectors.toCollection(ArrayList::new)));'
     lv=edit_once(lv,liveSites,liveSites+'\n        if (!loadPlugin && !spider.equals(originalSpider)) getLives().forEach(item -> { if (originalSpider.equals(item.getJar())) item.setJar(spider); });')
     planned[live]=lv
+    # Remote dynamic live uses only text already returned by an approved loaded
+    # plugin and parsed on a clone; no separate HTTP retrieval or favorite injection.
+    parser=file("app/src/main/java/com/fongmi/android/tv/api/parser/LiveParser.java")
+    lp=parser.read_text()
+    marker="    private static String getText(Live live) throws Exception {"
+    lp=edit_once(lp,marker,"""    public static void lumiBoundedText(Live live,String value) throws Exception {
+        """+PACKAGE+""".LumiLiveBridge.checkText(value);
+        if(!live.getGroups().isEmpty())throw new IllegalArgumentException("Live clone not empty");
+        if(Json.isArray(value))json(live,value);
+        else text(live,value);
+    }
+"""+marker)
+    planned[parser]=lp
+
 
     # Recovery pause protects real upstream dynamic plugin entry points, including cached
     # Python/JS/JAR spiders and local proxy/parser invocation, without changing authentication.
@@ -126,6 +154,23 @@ def prepare(root, check=False):
         return jarLoader.lumiJsonExtMixFor(Crypto.md5(jar),flag,key,name,jxs,url);
     }}
 """+boundMarker)
+    loadedMarker="    public Spider getSpider(String key) {"
+    bl=edit_once(bl,loadedMarker,f"""    public Spider lumiLoadedLiveSpider(String key,String api,String ext,String jar) {{
+        {pause}.requirePlugin();
+        if(!isCsp(api)||!{PACKAGE}.LumiGiteePins.permitted(jar))throw new IllegalStateException("Approved loaded live package required");
+        return jarLoader.lumiGetLoadedSpider(key,api,ext,jar);
+    }}
+    public Object[] lumiLiveProxyFor(String key,String api,String ext,String jar,Map<String,String> params) throws Exception {{
+        {pause}.requirePlugin();
+        if(!isCsp(api)||!{PACKAGE}.LumiGiteePins.permitted(jar))throw new IllegalStateException("Approved loaded live proxy required");
+        if(params.containsKey("siteKey")){{
+            if(!key.equals(params.get("siteKey")))throw new IllegalArgumentException("Live proxy source mismatch");
+            return jarLoader.lumiGetLoadedSpider(key,api,ext,jar).proxy(params);
+        }}
+        if("js".equals(params.get("do"))||"py".equals(params.get("do")))throw new IllegalArgumentException("Live proxy type mismatch");
+        return jarLoader.lumiProxyFor(Crypto.md5(jar),params);
+    }}
+"""+loadedMarker)
     planned[baseLoader]=bl
 
     # Record the real official playback phases without changing provider decisions,
@@ -366,7 +411,19 @@ def prepare(root, check=False):
 """+method)
     # Access to existing cached instances must not survive cancellation of this grant.
     spider='public Spider getSpider(String key, String api, String ext, String jar) {\n        checkCancellation();'
-    j=edit_once(j,spider,spider+f'\n        if(!{pin}.permitted(jar))throw new IllegalStateException("固定备用插件未获授权",new IOException("pin_required"));')
+    j=edit_once(j,spider,f"""public Spider getSpider(String key,String api,String ext,String jar) {{
+        return lumiSpider(key,api,ext,jar,false);
+    }}
+    public Spider lumiGetLoadedSpider(String key,String api,String ext,String jar) {{
+        return lumiSpider(key,api,ext,jar,true);
+    }}
+    private Spider lumiSpider(String key,String api,String ext,String jar,boolean loadedOnly) {{
+        checkCancellation();
+        if(!{pin}.permitted(jar))throw new IllegalStateException("固定备用插件未获授权",new IOException("pin_required"));""")
+    loadedKey='String spKey = jaKey + key + Crypto.md5(api + "\\0" + ext);\n        String cachedFailure'
+    j=edit_once(j,loadedKey,'String spKey = jaKey + key + Crypto.md5(api + "\\0" + ext);\n        if(loadedOnly&&(!loaders.containsKey(jaKey)||!hashes.containsKey(jaKey)))throw new IllegalStateException("Approved loaded live package required");\n        String cachedFailure')
+    j=edit_once(j,"parseJar(jaKey, jar);\n                // The name first: clear() empties the loaders before the names.",
+        "if(!loadedOnly)parseJar(jaKey,jar);\n                else if(!loaders.containsKey(jaKey)||!hashes.containsKey(jaKey))throw new IllegalStateException(\"Approved loaded live package required\");\n                // The name first: clear() empties the loaders before the names.")
     cache='public Spider cachedSpider(String key, String api, String ext, String jar) {'
     j=edit_once(j,cache,cache+f'\n        if(!{pin}.permitted(jar))return null;')
     hashed='public String loadedHash(String jar) {'
@@ -403,6 +460,14 @@ def prepare(root, check=False):
         return (JSONObject)method.invoke(null,jxs,name,flag,url);
     }
 """+marker)
+    proxyMarker='    private Object[] proxyInvoke(Method method, Map<String, String> params) {'
+    j=edit_once(j,proxyMarker,"""    public Object[] lumiProxyFor(String jarKey,Map<String,String> params) throws Exception {
+        Method method=methods.get(jarKey);
+        if(method==null||!loaders.containsKey(jarKey)||!hashes.containsKey(jarKey))throw new IOException("Assigned live proxy unavailable");
+        try{return (Object[])method.invoke(null,params);}
+        catch(ReflectiveOperationException | RuntimeException error){throw new IOException("Assigned live proxy failed");}
+    }
+"""+proxyMarker)
     planned[jar]=j
     artifact=file("app/src/main/java/com/fongmi/android/tv/api/loader/JarArtifact.java")
     art=artifact.read_text()

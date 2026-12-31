@@ -40,7 +40,7 @@ public final class LumiRemoteParser {
     }
     static JsonObject capabilities(){
         JsonObject j=new JsonObject();JsonArray types=new JsonArray();for(int t:new int[]{1,2,3,4})types.add(new JsonPrimitive(t));
-        j.addProperty("version",24);j.add("parserTypes",types);j.addProperty("webParser",false);
+        j.addProperty("version",26);j.addProperty("signedReload",true);j.addProperty("dynamicLive",true);j.add("parserTypes",types);j.addProperty("webParser",false);
         j.addProperty("multiQuality",true);j.addProperty("preparedCards",true);return j;
     }
     static JsonArray manifest(VodConfig config,String source){
@@ -51,22 +51,59 @@ public final class LumiRemoteParser {
             JsonObject row=new JsonObject();int type=p.getType();
             row.addProperty("name",LumiMediaContract.label(p.getName(),"解析 "+(index+1),128));row.addProperty("type",type);
             row.addProperty("bridgeParserId",parserId(source,index,p));
-            boolean supported=type>=1&&type<=4;
-            row.addProperty("supported",supported);
-            if(!supported)row.addProperty("bridgeReason","parser_interactive_required");
+            JsonArray flags=new JsonArray();Set<String> seen=new LinkedHashSet<>();
+            for(String flag:p.getExt().getFlag())if(flags.size()<128&&flag!=null&&!flag.isEmpty()&&flag.length()<=128&&!flag.contains("://")&&!flag.chars().anyMatch(Character::isISOControl)&&seen.add(flag))
+                flags.add(new JsonPrimitive(flag));
+            row.add("flags",flags);
+            String unavailable=unsupported(p,config);
+            row.addProperty("supported",unavailable==null);
+            if(unavailable!=null)row.addProperty("bridgeReason",unavailable);
             // No parser URL, script, credentials, or executable command travels to the Apple TV.
             result.add(row);
         }
         return result;
     }
+    private static boolean httpsParser(Parse p){
+        try{URI uri=URI.create(p.getUrl());
+            return "https".equalsIgnoreCase(uri.getScheme())&&uri.getHost()!=null&&uri.getRawUserInfo()==null&&uri.getRawFragment()==null&&uri.getPort()!=0&&uri.getPort()<=65535;
+        }catch(RuntimeException invalid){return false;}
+    }
+    private static String unsupported(Parse p,VodConfig cfg){
+        int type=p.getType();
+        if(type==0)return "parser_interactive_required";
+        if(type==1)return httpsParser(p)?null:"parser_https_required";
+        if(type==2||type==3)return p.getUrl().matches("[A-Za-z_][A-Za-z0-9_]{0,63}")?null:"parser_unavailable";
+        if(type==4){for(Parse candidate:cfg.getParses())if(candidate!=null&&candidate.getType()==1&&httpsParser(candidate))return null;return "parser_interactive_required";}
+        return "parser_unavailable";
+    }
+    static boolean requiresParse(Result result){return result.needParse()||result.isUseParse();}
+    static void parseAdvice(Result result,VodConfig config,String source,JsonObject media){
+        String explicit=result.getPlayUrl();
+        String reason=explicit.startsWith("json:")||explicit.startsWith("parse:")?"provider_parser_required":
+                result.needParse()?"provider_parse_required":"configured_flag_parse_required";
+        JsonArray preferred=new JsonArray(),other=new JsonArray();int i=0,listed=0;
+        for(Parse p:config.getParses()){
+            int ordinal=i++;if(p==null)continue;if(++listed>128)break;if(unsupported(p,config)!=null)continue;
+            if(explicit.startsWith("parse:")&&!p.getName().equals(explicit.substring(6)))continue;
+            if(explicit.startsWith("json:")&&(p.getType()!=1||!p.getUrl().equals(explicit.substring(5))))continue;
+            String id=parserId(source,ordinal,p);
+            if(p.getExt().getFlag().contains(result.getFlag()))preferred.add(new JsonPrimitive(id));
+            else other.add(new JsonPrimitive(id));
+        }
+        JsonArray candidates=new JsonArray();
+        for(JsonElement id:preferred)if(candidates.size()<128)candidates.add(id);
+        for(JsonElement id:other)if(candidates.size()<128)candidates.add(id);
+        if("provider_parser_required".equals(reason)&&candidates.size()==0)reason="provider_parser_unconfigured";
+        media.addProperty("parseReason",reason);media.add("parserCandidateIds",candidates);
+    }
     static Choice choice(VodConfig config,String source,String id)throws IOException{
         if(id==null)return null;
         if(!id.matches("[A-Za-z0-9_-]{43}"))throw failure("parser_unknown","parser_select");
-        int ordinal=0;for(Parse p:config.getParses()){
-            int index=ordinal++;if(p==null)continue;
+        int ordinal=0,listed=0;for(Parse p:config.getParses()){
+            int index=ordinal++;if(p==null)continue;if(++listed>128)break;
             if(!id.equals(parserId(source,index,p)))continue;
-            if(p.getType()==0)throw failure("parser_interactive_required","parser_select");
-            if(p.getType()<1||p.getType()>4)throw failure("parser_unavailable","parser_select");
+            String unavailable=unsupported(p,config);
+            if(unavailable!=null)throw failure(unavailable,"parser_select");
             return new Choice(id,p);
         }
         throw failure("parser_unknown","parser_select");
@@ -74,8 +111,8 @@ public final class LumiRemoteParser {
     static IOException failure(String code,String stage){return LumiMediaContract.failure(code,stage);}
     static final class Resolved{
         final String url;
-        final Map<String,String> headers;
-        Resolved(String url,Map<String,String> headers){this.url=url;this.headers=headers;}
+        final Map<String,String> headers;final JsonArray comments;
+        Resolved(String url,Map<String,String> headers,JsonArray comments){this.url=url;this.headers=headers;this.comments=comments;}
     }
     private static URI secureParserURI(String base,String web)throws IOException{
         try{
@@ -90,7 +127,7 @@ public final class LumiRemoteParser {
     }
     // Do not send the user's local proxy or LAN address to a public JSON parser, and
     // do not turn an external parse response into an authorized bridge loopback grant.
-    private static boolean publicMedia(String value){
+    static boolean publicMedia(String value){
         if(!LumiMediaContract.httpMedia(value))return false;
         try{
             String host=URI.create(value).getHost().toLowerCase(Locale.ROOT);
@@ -190,7 +227,7 @@ public final class LumiRemoteParser {
         // Never treat parser request credentials as media credentials. Only explicitly returned
         // media headers may bind Cookie to the newly returned media URL.
         Map<String,String> safe=headerMap(source,false);safe.putAll(headerMap(returned,true));
-        return new Resolved(url.trim(),safe);
+        return new Resolved(url.trim(),safe,LumiMediaContract.mergeComments(LumiMediaContract.parserComments(object.get("danmaku")),nested==null?null:LumiMediaContract.parserComments(nested.get("danmaku"))));
     }
     private static String text(JsonObject object,String key){
         JsonElement e=object.get(key);return e!=null&&e.isJsonPrimitive()?e.getAsString():"";
@@ -258,7 +295,7 @@ public final class LumiRemoteParser {
                 if(value.getUrl().isEmpty()||!LumiMediaContract.httpMedia(value.getUrl().v()))
                     throw failure("parser_response_schema","parser_response");
                 Map<String,String> safe=headerMap(source,false);safe.putAll(headerMap(value.getHeader(),true));
-                answer.complete(new Resolved(value.getUrl().v(),safe));
+                answer.complete(new Resolved(value.getUrl().v(),safe,LumiMediaContract.comments(value,"parser")));
             }catch(Throwable failure){answer.completeExceptionally(LumiPlayerEvidence.mark(failure,"parser_plugin","parser_failed"));}
             finally{pluginPending.set(false);}
         }),"lumi-parser");
