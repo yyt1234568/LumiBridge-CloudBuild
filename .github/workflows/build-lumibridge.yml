@@ -1,0 +1,146 @@
+name: Build LumiBridge TV APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      UPSTREAM_COMMIT: d46ad2509ac3e95d7458462de792a5d90bee2e02
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: actions/setup-python@v7
+        id: python
+        with:
+          python-version: '3.10'
+
+      - name: Fetch pinned YingShiCang source
+        id: upstream
+        run: |
+          mkdir -p "$RUNNER_TEMP/YingShiCang"
+          cd "$RUNNER_TEMP/YingShiCang"
+          git init
+          git remote add origin https://github.com/LuckyWDGS/YingShiCang.git
+          git fetch --depth 1 origin "$UPSTREAM_COMMIT"
+          git checkout FETCH_HEAD
+          lock=$(sha256sum scripts/media3/sources.lock.json)
+          echo "media3_lock_sha=${lock%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Android SDK packages
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses > /dev/null
+          "$sdkmanager" --install 'platforms;android-37.0' 'build-tools;36.0.0'
+
+      - name: Cache Media3 source and Maven packages
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/ysc-media3/media
+            ~/ysc-media3/repo
+          key: media3-ci-stub-${{ env.UPSTREAM_COMMIT }}-${{ steps.upstream.outputs.media3_lock_sha }}
+
+      - name: Prepare Media3 with the CI native manifest
+        working-directory: ${{ runner.temp }}/YingShiCang
+        run: |
+          media="$HOME/ysc-media3/media"
+          python scripts/prepare_media.py --destination "$media"
+          props="$media/libraries/decoder_ffmpeg/src/main/resources/META-INF/androidx.media3.decoder.ffmpeg/native-dependencies.properties"
+          if [ ! -f "$props" ]; then
+            mkdir -p "$(dirname "$props")"
+            printf '%s\n' '# CI stub: no native libraries.' \
+              'manifest.kind=ci-stub' 'android.ndk.version=30.0.16248370' > "$props"
+          fi
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Build Media3 Maven packages
+        working-directory: ${{ runner.temp }}/YingShiCang
+        run: |
+          export MEDIA3_DIR="$HOME/ysc-media3/media"
+          export MEDIA3_REPO="$HOME/ysc-media3/repo"
+          python scripts/build_media3.py --check || python scripts/build_media3.py
+
+      - name: Apply LumiBridge and verify patch idempotence
+        run: |
+          python3 -B "$GITHUB_WORKSPACE/Companion/Android/prepare.py" "$RUNNER_TEMP/YingShiCang"
+          check_out=$(python3 -B "$GITHUB_WORKSPACE/Companion/Android/prepare.py" "$RUNNER_TEMP/YingShiCang" --check)
+          echo "$check_out"
+          printf '%s\n' "${check_out%%$'\n'*}" | grep -Fxq '干跑，未写入 · 0 项'
+
+      - name: Check Android 7 API compatibility and build TV APKs
+        working-directory: ${{ runner.temp }}/YingShiCang
+        env:
+          PYTHON_BUILD: ${{ steps.python.outputs.python-path }}
+        run: |
+          export MEDIA3_DIR="$HOME/ysc-media3/media"
+          export MEDIA3_REPO="$HOME/ysc-media3/repo"
+          ./gradlew :app:lintVitalLeanbackRelease :app:assembleLeanbackDebug --console=plain
+
+      - name: Collect and verify both APKs
+        run: |
+          apk_dir="$RUNNER_TEMP/YingShiCang/app/build/outputs/apk/leanback/debug"
+          mkdir -p "$RUNNER_TEMP/dist"
+          cd "$RUNNER_TEMP/dist"
+          shopt -s nullglob
+          apks=()
+          for abi in arm64-v8a armeabi-v7a; do
+            matches=("$apk_dir"/*"$abi"*.apk)
+            if (( ${#matches[@]} != 1 )) || [[ ! -f "${matches[0]}" ]]; then
+              echo "::error::Expected one $abi APK in $apk_dir, found ${#matches[@]}"
+              exit 1
+            fi
+            size=$(stat -c %s -- "${matches[0]}")
+            if (( size <= 5242880 )); then
+              echo "::error::$abi APK has $size bytes, expected more than 5242880"
+              exit 1
+            fi
+            name="LumiBridge-tv-$abi.apk"
+            cp -- "${matches[0]}" "$name"
+            apks+=("$name")
+          done
+
+          sha256sum -- "${apks[@]}" > SHA256SUMS.txt
+          cat > INSTALL-TV.txt <<'EOF'
+          LumiBridge 安卓电视安装说明
+
+          1. 解压下载的 ZIP。64 位安卓电视或盒子选 LumiBridge-tv-arm64-v8a.apk，
+             32 位安卓电视或盒子选 LumiBridge-tv-armeabi-v7a.apk。系统需支持安装 APK。
+          2. 将所选 APK 拷到电视，通过文件管理器打开安装。按系统提示允许此来源安装。
+             SHA256SUMS.txt 提供校验值，适用时可运行 sha256sum -c SHA256SUMS.txt。
+          3. 让电视与 Apple TV 连接同一局域网。电视打开 LumiBridge 查看 6 位配对码，
+             在 Apple TV 的映屿影视仓进入「JAR 解析节点」配对。首次切换订阅时，
+             回到安卓电视人工核验订阅地址并允许。
+          EOF
+
+          {
+            printf '## LumiBridge TV APK\n\n'
+            printf '| 文件 | 大小 | SHA-256 |\n| --- | ---: | --- |\n'
+            while read -r checksum name; do
+              size=$(stat -c %s -- "$name")
+              printf '| `%s` | %s 字节 | `%s` |\n' "$name" "$size" "$checksum"
+            done < SHA256SUMS.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: LumiBridge-TV-APKs
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 30
