@@ -118,16 +118,14 @@ jobs:
 
           sha256sum -- "${apks[@]}" > SHA256SUMS.txt
           cat > INSTALL-TV.txt <<'EOF'
-          LumiBridge 安卓电视安装说明
+          LumiBridge 安卓电视 CI 编译验证制品（非正式覆盖升级包）
 
-          1. 解压下载的 ZIP。64 位安卓电视或盒子选 LumiBridge-tv-arm64-v8a.apk，
-             32 位安卓电视或盒子选 LumiBridge-tv-armeabi-v7a.apk。系统需支持安装 APK。
-          2. 将所选 APK 拷到电视，通过文件管理器打开安装。按系统提示允许此来源安装。
-             SHA256SUMS.txt 提供校验值，适用时可运行 sha256sum -c SHA256SUMS.txt。
-          3. 让电视与 Apple TV 连接同一局域网。电视打开 LumiBridge 查看 6 位配对码，
-             在映屿影视仓 Build 16 的「JAR 解析节点」重新配对，核对两端16位设备指纹，
-             在安卓电视确认这台设备的自动切换权限（仅一次）。之后切换订阅自动同步，
-             无需逐地址确认。旧版凭据不会自动升级；请只信任自己控制的设备并使用可信局域网。
+          1. 此 GitHub Actions ZIP 为临时 CI debug 签名验证制品，签名可能与既有安装不同。
+             不要用它直接覆盖正式长期签名版，也不要因签名不符自行删除原安装和数据。
+          2. 正式长期专用签名 APK 另由本机对已验证的 CI 制品重新签名并核对证书、ABI及散列。
+             请以正式交付文件和验收报告为准；其私钥与口令不进入 GitHub。
+          3. 此 CI ZIP 含 arm64-v8a / armeabi-v7a 两个 ABI 与 SHA256SUMS.txt，
+             专供独立测试环境核验编译结果，不代表真实订阅或插件播放已通过。
           EOF
 
           {

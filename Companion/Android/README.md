@@ -1,4 +1,4 @@
-# LumiBridge 0.5.2（Build 19）：安卓电视解析节点
+# LumiBridge 0.5.2（Build 20）：安卓电视解析节点
 
 本目录是 [LuckyWDGS/YingShiCang](https://github.com/LuckyWDGS/YingShiCang) 的 **独立 TV 安装包源码补丁**，不是原版 APK 自带的服务。包名 `com.lumi.bridge.tv`，Java 命名空间保持上游兼容。不会覆盖原影视仓，不需要 Google 服务、root 或实体 Apple TV。针对可安装兼容 Android APK 的 ARM 电视或电视盒子；电视品牌名称本身不代表其系统开放 APK 或一定允许后台运行。
 
@@ -82,3 +82,12 @@ JSON 中包含回环 URL 的字段统一把本机 `127.0.0.1` / `localhost` 的�
 - 文件上限 8 MiB，JSON 解码上限约 11 MiB，总 API 时间预算15秒。严格验证文件类型、原始路径、声明大小、标准 Base64、同一官方 Git blob 对象 SHA-1/SHA-256 以及原本期望的 MD5。MD5 用于同一官方源的内容一致性另检，不是独立发布者签名或全局信任授权。只有这些检查成功才写入既有私有暂存文件并继续上游 JarArtifact 原有 ZIP/DEX 检查、摘要、原子安装与失败缓存回退。
 - 状态及详细日志 jar_fallback 事件报告 gitee_api_ok（仅表示备用传输内容通过校验，最终是否可加载看 jarReady）、gitee_api_no_checksum（原源绑定或可靠校验前提不足）、gitee_api_not_applicable（不满足严格路线/路径）、gitee_api_denied（无权限/不存在/限流）、gitee_api_http、gitee_api_tls、gitee_api_timeout、gitee_api_malformed、gitee_api_too_large、gitee_api_mismatch、gitee_api_io、gitee_api_archive_invalid。失败继续保留原始 TLS 诊断，并不降低证书验证。
 - 真实用户配置的 JAR 路径形状、声明校验值及该官方 API 的实际内容/权限/大小未实测，不能据实现或离线夹具通过认定实际播放恢复。不会为验收下载或执行未知插件。
+
+
+### Build 20：显式选定一个独立的官方固定插件版本
+
+- Build 19 原始 HTTPS 路径和声明 MD5 备用机制保持原有保护。未知 query 与缺少发布者校验值不会被自动忽略。实机的原始 JAR 仍可能因 TLS、配置或其他网络/服务器原因无法访问。
+- 当真实原始下载在已验证传输上于 Gitee CDN 发生 TLS 故障且没有已声明校验值时，已授权 P-256 配对设备可在 LumiBox 选择「核验固定备用版本」。选定前只从 Gitee 官方 HTTPS 匿名获取公开仓库、精确分支→固定 commit（完整 commit 引用独立确认）、逐层树元数据和唯一 regular blob 标识/大小；不下载内容，不转发原 query 或身份，不猜分支、不跟随跳转。用户明确确认的是独立 Git 对象而不是原地址字节等价或安全认证。
+- /pinCandidate、/pinApprove、/pinRevoke 均使用 /switchChallenge 签发的一次性 60 秒 nonce，P-256 DER 签名域 LumiBridge-pin-v1，UTF8 换行字段依次为 token SHA256 base64url、nonce、candidate/approve/revoke、sourceDigest、declarationDigest、commit、blob、decimal size。候选使用空 commit/blob、size 0；授权与撤销绑定同一候选及作用域。授权候选 5 分钟内有效，只有完整原始订阅和插件声明的 SHA256（含原始 query）匹配、原配对设备仍被授权时才可用；不用再确认同一固定对象。
+- 选定后的重新同步仍先走完整原始 HTTPS URL。只有指定 CDN 的真实 TLS 失败才尝试官方固定 Blob HTTPS API。内容须匹配已批准 blob SHA（Git 对象头+字节）与大小，最大 8 MiB、15 秒、Base64 严格校验及上游 JarArtifact DEX/ZIP 门禁。平台证书/域名验证与访问限制不变。固定替代与原始下载分别使用独立随机 pinId 的磁盘路径、标记及独立 loader key；没有原始校验值时绝不把替代字节写入原 URL 的缓存。每次读取固定缓存重算 Git blob hash。跨订阅、声明变化或撤销后不允许复用旧固定加载器及其代理；已执行的插件可能留在进程中，撤销后重新同步，必要时重启节点。
+- status/switch/site 诊断增加 pinState（unselected/candidate_ready/approved/used/failed/not_required）、双 scope digest、已知固定 commit/blob/size 和安全原因 artifactFallbackReasons；approved 不等于已下载，used 不等于所有站点可播。报告不输出原地址、query、用户名、cookie 或 token。无真实第三方插件用于自动化验收。

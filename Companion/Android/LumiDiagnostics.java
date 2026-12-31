@@ -73,7 +73,7 @@ public final class LumiDiagnostics {
     static JsonObject deviceContext(){
         JsonObject j=new JsonObject();long now=System.currentTimeMillis()/1000L;if(date(now))j.addProperty("deviceTime",now);
         int api=Build.VERSION.SDK_INT;if(api>=1&&api<=100)j.addProperty("api",api);
-        j.addProperty("build",19);return j;
+        j.addProperty("build",20);return j;
     }
     static Integer httpStatus(Throwable t){
         Set<Throwable> seen=Collections.newSetFromMap(new IdentityHashMap<Throwable,Boolean>());
@@ -190,19 +190,40 @@ public final class LumiDiagnostics {
     // Weak keys distinguish failed/switched configurations without exporting or persisting private addresses.
     private static final Map<VodConfig,Probe> probes=new WeakHashMap<>();
     private static final class Probe {
-        final String jar,sourceDigest;Problem failure;
-        Probe(VodConfig config,String jar){this.jar=jar;String source=VodConfig.get()==config?VodConfig.getUrl():null;
-            this.sourceDigest=source==null?"":LumiSignatures.hex(LumiTrust.hash(source));}
+        final String declaration,sourceDigest,owner;String jar;Problem failure;
+        Probe(VodConfig config,String raw){
+            this.declaration=raw;this.jar=raw;this.owner=LumiTrace.owner();
+            String source=VodConfig.get()==config?VodConfig.getUrl():null;
+            this.sourceDigest=source==null?"":LumiGiteePins.digest(source);
+            if(source!=null&&raw!=null)
+                this.jar=LumiGiteePins.effective(new LumiGiteePins.Context(config,source,raw,owner,raw,false));
+        }
+        LumiGiteePins.Context context(VodConfig config,String source){
+            if(source==null||declaration==null||!sourceDigest.equals(LumiGiteePins.digest(source)))return null;
+            boolean failed=failure!=null&&failure.fallback!=null&&failure.tls!=null
+                &&failure.tls.has("hostDigest")&&LumiGiteeFallback.CDN_DIGEST.equals(failure.tls.get("hostDigest").getAsString());
+            return new LumiGiteePins.Context(config,source,declaration,owner,jar,failed);
+        }
     }
     /** The fallback may use only the active configuration's exact primary spider declaration. */
     public static synchronized String giteePublisher(String address,String declared){
         VodConfig active=VodConfig.get();Probe p=probes.get(active);String source=VodConfig.getUrl();
-        if(p==null||p.jar==null||source==null||!p.sourceDigest.equals(LumiSignatures.hex(LumiTrust.hash(source))))return null;
-        String[] parts=p.jar.split(";md5;",-1);
+        if(p==null||p.declaration==null||source==null||!p.sourceDigest.equals(LumiSignatures.hex(LumiTrust.hash(source))))return null;
+        String[] parts=p.declaration.split(";md5;",-1);
         if(parts.length!=2||!parts[0].equals(address)||!parts[1].trim().equals(declared))return null;
         return source;
     }
-    public static synchronized void began(VodConfig config,String jar){probes.put(config,new Probe(config,jar));}
+    public static synchronized String began(VodConfig config,String jar){
+        Probe p=new Probe(config,jar);probes.put(config,p);return p.jar;
+    }
+    static synchronized LumiGiteePins.Context currentPinContext(){
+        VodConfig config=VodConfig.get();Probe p=probes.get(config);
+        return p==null?null:p.context(config,VodConfig.getUrl());
+    }
+    static void describePin(JsonObject out,String token){
+        String owner="granted".equals(LumiTrust.grant(token))?LumiTrust.traceOwner(token):null;
+        LumiGiteePins.describe(out,currentPinContext(),owner);
+    }
     public static synchronized void failed(VodConfig config,String jar,Throwable error){
         Probe p=probes.get(config);if(p!=null&&Objects.equals(jar,p.jar)){p.failure=failure(error,"unknown");LumiTrace.markFailure("jar",error);}
     }

@@ -256,6 +256,128 @@ public final class BridgeContract{
             expect(diagnostic.get("artifactFallback").getAsString().equals("gitee_api_denied"),"safe fallback outcome is visible on root TLS diagnosis");
         }finally{java.nio.file.Files.deleteIfExists(target);}
     }
+    private static String fixedHex(String token,int n){return String.join("",Collections.nCopies(n,token));}
+    private JsonObject pinRequest(KeyPair pair,String token,String nonce,String action,String sd,String dd,String commit,String blob,int size)throws Exception{
+        JsonObject j=new JsonObject();j.addProperty("sourceDigest",sd);j.addProperty("declarationDigest",dd);
+        j.addProperty("commit",commit);j.addProperty("blob",blob);j.addProperty("size",size);j.addProperty("nonce",nonce);
+        j.addProperty("signature",sign(pair,"LumiBridge-pin-v1\n"+LumiTrust.enc(LumiTrust.hash(token))+"\n"+nonce+"\n"+action+"\n"+sd+"\n"+dd+"\n"+commit+"\n"+blob+"\n"+size));return j;
+    }
+    private void rejectedMeta(LumiGiteeFallback.Plan plan,Map<String,String> replies,String endpoint,String response,String message)throws Exception{
+        Map<String,String> altered=new HashMap<>(replies);altered.put(endpoint,response);
+        try{LumiGiteePins.resolve(plan,(uri,limit,time)->new LumiGiteeFallback.Reply(200,altered.getOrDefault(uri.getRawPath(),"{}").getBytes(StandardCharsets.UTF_8)));throw new AssertionError("accepted "+message);}
+        catch(IOException expected){expect(true,message);}
+    }
+    private void fixedGitee(String legacy)throws Exception{
+        String initial=VodConfig.url,source="https://fixtures.example/fixed-source?opaque=private-source-fixture";
+        String raw="https://gitee.com/fixture/project/raw/main/dir/test.jar?unknown=private-raw-fixture";
+        String base="/api/v5/repos/fixture/project",commit=fixedHex("1",40),tree=fixedHex("2",40),dir=fixedHex("3",40);
+        ByteArrayOutputStream bytes=new ByteArrayOutputStream();try(java.util.zip.ZipOutputStream zip=new java.util.zip.ZipOutputStream(bytes)){
+            zip.putNextEntry(new java.util.zip.ZipEntry("classes.dex"));zip.write("not executable fixed fixture".getBytes(StandardCharsets.UTF_8));zip.closeEntry();
+        }
+        byte[] data=bytes.toByteArray();String blob=blobSHA(data);
+        Map<String,String> replies=new HashMap<>();replies.put(base,"{\"private\":false}");
+        replies.put(base+"/branches/main","{\"commit\":{\"sha\":\""+commit+"\",\"tree\":{\"sha\":\""+tree+"\"}}}");
+        replies.put(base+"/commits/"+commit,"{\"sha\":\""+commit+"\",\"commit\":{\"tree\":{\"sha\":\""+tree+"\"}}}");
+        replies.put(base+"/git/trees/"+tree,"{\"sha\":\""+tree+"\",\"truncated\":false,\"tree\":[{\"path\":\"dir\",\"mode\":\"040000\",\"type\":\"tree\",\"sha\":\""+dir+"\"}]}");
+        replies.put(base+"/git/trees/"+dir,"{\"sha\":\""+dir+"\",\"truncated\":false,\"tree\":[{\"path\":\"test.jar\",\"mode\":\"100644\",\"type\":\"blob\",\"sha\":\""+blob+"\",\"size\":"+data.length+"}]}");
+        List<String> visited=new ArrayList<>();
+        LumiGiteeFallback.Transport fake=(uri,max,timeout)->{
+            expect(uri.getHost().equals("gitee.com")&&"https".equals(uri.getScheme())&&uri.getRawQuery()==null&&max==2*1024*1024&&timeout>0&&timeout<=15000,"metadata only official bounded path without original query");
+            String p=uri.getRawPath();visited.add(p);expect(replies.containsKey(p),"known metadata endpoint, no file body");
+            return new LumiGiteeFallback.Reply(200,replies.get(p).getBytes(StandardCharsets.UTF_8));
+        };
+        LumiGiteeFallback.Plan plan=LumiGiteeFallback.plan(raw,true);
+        expect(plan!=null&&LumiGiteeFallback.plan(raw)==null,"candidate deliberately not ordinary raw equivalent");
+        LumiGiteePins.Manifest resolved=LumiGiteePins.resolve(plan,fake);
+        expect(resolved.matches(commit,blob,data.length)&&visited.size()==4,"fixed public repo commit tree exact regular blob");
+        String root=replies.get(base+"/git/trees/"+tree),leaf=replies.get(base+"/git/trees/"+dir);
+        rejectedMeta(plan,replies,base,"{\"private\":true}","private repo never accepted");
+        rejectedMeta(plan,replies,base,"{\"private\":true,\"private\":false}","duplicate metadata rejected");
+        rejectedMeta(LumiGiteeFallback.plan(raw.replace("/main/","/"+commit+"/"),true),replies,base+"/commits/"+commit,replies.get(base+"/commits/"+commit).replace(commit,fixedHex("4",40)),"fixed commit mismatch");
+        rejectedMeta(plan,replies,base+"/git/trees/"+tree,root.replace("false","true"),"truncated root tree rejected");
+        rejectedMeta(plan,replies,base+"/git/trees/"+dir,leaf.replace("100644","120000"),"symlink not alternate executable");
+        rejectedMeta(plan,replies,base+"/git/trees/"+dir,leaf.replace("\"size\":"+data.length,"\"size\":"+(LumiGiteeFallback.MAX_FILE+1)),"oversize regular blob not selectable");
+        rejectedMeta(plan,replies,base+"/git/trees/"+dir,leaf.replace("\"test.jar\"","\"other.jar\""),"path must occur exactly");
+        String duplicate=leaf.substring(0,leaf.length()-2)+","+leaf.substring(leaf.indexOf("[")+1,leaf.length()-2)+"]}";
+        rejectedMeta(plan,replies,base+"/git/trees/"+dir,duplicate,"duplicate exact path refused");
+        Map<String,String> rootByCommit=new HashMap<>(replies);rootByCommit.put(base+"/branches/main","{\"commit\":{\"sha\":\""+commit+"\"}}");
+        rootByCommit.put(base+"/git/trees/"+commit,root.replace("040000","40000"));
+        expect(LumiGiteePins.resolve(plan,(uri,max,time)->new LumiGiteeFallback.Reply(200,rootByCommit.get(uri.getRawPath()).getBytes(StandardCharsets.UTF_8))).matches(commit,blob,data.length),"official tree-by-fixed-commit response supported without moving ref");
+        KeyPair key=keyPair(),other=keyPair();LumiTrust.refresh();
+        String token=request(Method.POST,"/lumi/pair",pairing(key,LumiTrust.display(),"Fixed fixture TV").toString()).get("token").getAsString();
+        String owner=LumiTrust.enc(LumiTrust.hash(token)),path="/lumi/"+token+"/";
+        expect(LumiTrust.grantLocal(owner,rawPoint(key)),"fixture fixed owner one-time paired grant");
+        VodConfig.url=source;
+        IOException tls=cdnTls("raw.giteeusercontent.com",443);LumiGiteeFallback.attach(tls,LumiGiteeFallback.Result.NOT_APPLICABLE);
+        expect(raw.equals(LumiDiagnostics.began(VodConfig.get(),raw)),"unapproved declaration stays raw");
+        LumiDiagnostics.failed(VodConfig.get(),raw,tls);
+        LumiGiteePins.Context current=LumiDiagnostics.currentPinContext();
+        String sd=current.sourceDigest,dd=current.declarationDigest;
+        JsonObject statusJson=request(Method.GET,path+"status","");
+        expect("unselected".equals(statusJson.get("pinState").getAsString())&&statusJson.getAsJsonArray("artifactFallbackReasons").size()==2
+            &&statusJson.get("pinSourceDigest").getAsString().equals(sd)&&statusJson.get("pinDeclarationDigest").getAsString().equals(dd),"both reasons in authenticated status");
+        expect(!statusJson.toString().contains("private-raw-fixture")&&!statusJson.toString().contains("private-source-fixture"),"raw query/source not exposed");
+        request(Method.POST,"/lumi/"+legacy+"/pinCandidate","{}");expect(status==403,"legacy cannot select new executable");
+        String n=nonce(token);
+        JsonObject valid=pinRequest(key,token,n,"candidate",sd,dd,"","",0);
+        request(Method.POST,path+"pinCandidate",pinRequest(other,token,n,"candidate",sd,dd,"","",0).toString());expect(status==403,"wrong signing key denied");
+        request(Method.POST,path+"pinApprove",valid.toString());expect(status==403,"candidate signature cannot approve");
+        expect(owner.equals(LumiTrust.signedPin(token,n,"candidate",sd,dd,"","",0,valid.get("signature").getAsString())),"valid domain-separated candidate proof");
+        expect(LumiTrust.signedPin(token,n,"candidate",sd,dd,"","",0,valid.get("signature").getAsString())==null,"candidate nonce one-use");
+        request(Method.POST,path+"switch",signed(key,token,n,source).toString());expect(status==403,"nonce shared across actions cannot be reused as switch");
+        expect(LumiGiteePins.candidate(current,owner,fake).matches(commit,blob,data.length),"metadata selection does not load blob");
+        expect("candidate_ready".equals(request(Method.GET,path+"status","").get("pinState").getAsString()),"candidate available to matching identity");
+        expect(raw.equals(LumiDiagnostics.began(VodConfig.get(),raw)),"candidate not approved cannot create virtual source");
+        LumiDiagnostics.failed(VodConfig.get(),raw,tls);current=LumiDiagnostics.currentPinContext();
+        String wrongBlob=fixedHex("7",40);
+        request(Method.POST,path+"pinApprove",pinRequest(key,token,nonce(token),"approve",sd,dd,commit,wrongBlob,data.length).toString());expect(status==409,"explicit approved object must equal verified candidate");
+        java.lang.reflect.Field clock=android.os.SystemClock.class.getField("offset");long old=clock.getLong(null);
+        clock.setLong(null,old+300001);
+        request(Method.POST,path+"pinApprove",pinRequest(key,token,nonce(token),"approve",sd,dd,commit,blob,data.length).toString());expect(status==409,"expired candidate refused");
+        clock.setLong(null,old);
+        expect(LumiGiteePins.candidate(current,owner,fake)!=null,"new candidate after expiry");
+        String oldSource=VodConfig.url;VodConfig.url="https://fixtures.example/different";
+        request(Method.POST,path+"pinApprove",pinRequest(key,token,nonce(token),"approve",sd,dd,commit,blob,data.length).toString());expect(status==409,"switched source cannot approve stale candidate");
+        VodConfig.url=oldSource;
+        expect(LumiGiteePins.candidate(current,owner,fake)!=null,"candidate tied to original full declaration");
+        JsonObject approved=pinRequest(key,token,nonce(token),"approve",sd,dd,commit,blob,data.length);
+        JsonObject grant=request(Method.POST,path+"pinApprove",approved.toString());
+        expect(status==200&&"approved".equals(grant.get("pinState").getAsString())&&grant.get("pinBlob").getAsString().equals(blob),"one explicit fixed version approval, no load");
+        expect(!LumiTrust.prefs().getAll().toString().contains("private-raw-fixture")&&!LumiTrust.prefs().getAll().toString().contains("private-source-fixture"),"pin stores digests and fixed object only");
+        request(Method.POST,path+"pinApprove",approved.toString());expect(status==403,"approval cannot replay");
+        String virtual=LumiDiagnostics.began(VodConfig.get(),raw);
+        expect(LumiGiteePins.virtual(virtual)&&!virtual.contains(raw)&&!virtual.contains(blob),"distinct random loader namespace");
+        LumiGiteePins.Binding binding=LumiGiteePins.active(virtual);expect(binding!=null&&LumiGiteePins.still(binding),"approved exact binding active");
+        File target=File.createTempFile("fixture-fixed-",".jar");
+        try{
+            LumiGiteeFallback.Transport body=(uri,max,time)->{
+                expect(uri.toASCIIString().equals("https://gitee.com"+base+"/git/blobs/"+blob)&&uri.getRawQuery()==null,"only approved immutable blob endpoint");
+                try{return api(metadata("unused",data));}catch(Exception e){throw new IOException(e);}
+            };
+            expect(LumiGiteePins.fetch(binding,target,body)==LumiGiteeFallback.Result.OK&&LumiGiteePins.verified(binding,target),"approved fixed object bytes independently recomputed");
+            byte[] corrupted=data.clone();corrupted[0]^=1;
+            JsonObject wrong=metadata("unused",corrupted);wrong.addProperty("sha",blob);
+            expect(LumiGiteePins.fetch(binding,target,(uri,m,t)->api(wrong))==LumiGiteeFallback.Result.MISMATCH
+                &&Arrays.equals(java.nio.file.Files.readAllBytes(target.toPath()),data),"tamper does not overwrite cache");
+            expect(LumiGiteePins.fetch(binding,target,(uri,m,t)->new LumiGiteeFallback.Reply(403,new byte[0]))==LumiGiteeFallback.Result.DENIED,"official access restrictions retained");
+            expect(LumiGiteePins.fetch(binding,target,(uri,m,t)->new LumiGiteeFallback.Reply(302,new byte[0]))==LumiGiteeFallback.Result.HTTP,"no alternate redirect");
+            java.nio.file.Files.write(target.toPath(),corrupted);expect(!LumiGiteePins.verified(binding,target),"cached byte mutation rejected");
+            java.nio.file.Files.write(target.toPath(),data);
+            com.fongmi.android.tv.api.loader.BaseLoader.hash=fixedHex("a",64);LumiGiteePins.loaded(binding);
+            expect("used".equals(request(Method.GET,path+"status","").get("pinState").getAsString()),"used is distinct from merely approved");
+            String changed=raw+"-changed";
+            expect(changed.equals(LumiDiagnostics.began(VodConfig.get(),changed))&&!LumiGiteePins.permitted(virtual),"query changes revoke applicability and old virtual execution");
+            expect(virtual.equals(LumiDiagnostics.began(VodConfig.get(),raw)),"same approved digest reuses pin, no renewed approval");
+            request(Method.POST,path+"pinRevoke",pinRequest(other,token,nonce(token),"revoke",sd,dd,commit,blob,data.length).toString());expect(status==403,"wrong key cannot revoke grant");
+            JsonObject revoked=request(Method.POST,path+"pinRevoke",pinRequest(key,token,nonce(token),"revoke",sd,dd,commit,blob,data.length).toString());
+            expect(status==200&&"unselected".equals(revoked.get("pinState").getAsString())&&sd.equals(revoked.get("pinSourceDigest").getAsString()),"signed revoke returns exact scope");
+            expect(!LumiGiteePins.permitted(virtual)&&!LumiGiteePins.verified(binding,target)
+                &&LumiGiteePins.fetch(binding,target,(u,m,t)->{throw new AssertionError("revoked pin network");})==LumiGiteeFallback.Result.PIN_REQUIRED,"revoked object/cache cannot be reused");
+            expect(raw.equals(LumiDiagnostics.began(VodConfig.get(),raw)),"revoke restores original request, no implicit fallback");
+        }finally{
+            target.delete();LumiTrust.revoke(owner);VodConfig.url=initial;LumiDiagnostics.began(VodConfig.get(),"");
+        }
+    }
     void run()throws Exception{
         LumiBridgeService.active=true;
         VodConfig.empty=true;LumiSources.restoreIfEmpty();LumiSources.restoreIfEmpty();expect(VodConfig.restores==1,"restore saved once when empty");
@@ -381,6 +503,7 @@ public final class BridgeContract{
         host="not-local";request(Method.POST,path+"switch",httpBody);expect(status==403,"foreign Host switch refused");host="192.168.1.4:9978";
         LumiSources.SWITCH.acquire();try{request(Method.POST,path+"switch",httpBody);expect(status==409,"switch mutex");}finally{LumiSources.SWITCH.release();}
         officialGitee();
+        fixedGitee(t);
         transportEvidence();
         diagnosticJournal(t,site);
         signedGrant(t);

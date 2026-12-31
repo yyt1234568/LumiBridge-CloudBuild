@@ -9,13 +9,13 @@ import java.util.*;
 /** Bounded, in-memory, schema-only journal. No URI, credentials, arbitrary message or body is stored. */
 public final class LumiTrace {
     private LumiTrace(){}
-    private static final Set<String> STAGES=new HashSet<>(Arrays.asList("switch","switch_challenge","config","copy","fetch","catalog","lists","jar","sites","rest","jar_checksum","jar_download","jar_fallback","jar_init","jar_cache","plugin","home","category","search","detail","play","unknown"));
-    private static final Set<String> RESULTS=new HashSet<>(Arrays.asList("ok","failed","unknown","busy","timeout","load_timeout","load_failed","interrupted","invalid_request","invalid_filters","not_available","not_found","method","unavailable","source_trust_required","subscription_grant_required","switch_signature_invalid","jar_download","jar_checksum","jar_invalid","jar_entry_init","plugin_native","plugin_class","plugin_tls","plugin_dns","plugin_timeout","plugin_init","plugin_failed","jar_unverified","gitee_api_ok","gitee_api_not_applicable","gitee_api_no_checksum","gitee_api_denied","gitee_api_http","gitee_api_tls","gitee_api_timeout","gitee_api_malformed","gitee_api_too_large","gitee_api_mismatch","gitee_api_io","gitee_api_archive_invalid","cache_matching_md5","cache_preferred_verified","cache_fallback_verified","artifact_validated","ready","deferred","unverified","not_required"));
+    private static final Set<String> STAGES=new HashSet<>(Arrays.asList("switch","switch_challenge","pin_candidate","pin_approve","pin_revoke","config","copy","fetch","catalog","lists","jar","sites","rest","jar_checksum","jar_download","jar_fallback","jar_init","jar_cache","plugin","home","category","search","detail","play","unknown"));
+    private static final Set<String> RESULTS=new HashSet<>(Arrays.asList("ok","failed","unknown","busy","timeout","load_timeout","load_failed","interrupted","invalid_request","invalid_filters","not_available","not_found","method","unavailable","source_trust_required","subscription_grant_required","switch_signature_invalid","jar_download","jar_checksum","jar_invalid","jar_entry_init","plugin_native","plugin_class","plugin_tls","plugin_dns","plugin_timeout","plugin_init","plugin_failed","jar_unverified","gitee_api_ok","gitee_api_not_applicable","gitee_api_no_checksum","gitee_api_denied","gitee_api_http","gitee_api_tls","gitee_api_timeout","gitee_api_malformed","gitee_api_too_large","gitee_api_mismatch","gitee_api_io","gitee_api_archive_invalid","pin_required","pin_failed","pin_used","pin_unavailable","pin_candidate_failed","pin_mismatch","pin_signature_invalid","cache_matching_md5","cache_preferred_verified","cache_fallback_verified","artifact_validated","ready","deferred","unverified","not_required"));
     private static final int ROWS=64, BYTES=24576;
     static final class Box {boolean active=true;final ArrayDeque<JsonObject> events=new ArrayDeque<>();}
     public static final class Context{
-        private final String id;private final Box box;
-        private Context(Box box){byte[] bytes=new byte[8];LumiTrust.RNG.nextBytes(bytes);id=LumiSignatures.hex(bytes);this.box=box;}
+        private final String id,owner;private final Box box;
+        private Context(Box box,String owner){this.owner=owner;byte[] bytes=new byte[8];LumiTrust.RNG.nextBytes(bytes);id=LumiSignatures.hex(bytes);this.box=box;}
     }
     private static final Map<String,Box> boxes=new LinkedHashMap<>();
     private static final Box local=new Box();
@@ -44,18 +44,19 @@ public final class LumiTrace {
     private static synchronized Context create(String owner){
         if(owner==null)return null;
         if(!boxes.containsKey(owner)&&boxes.size()>=16){Iterator<Box> values=boxes.values().iterator();Box old=values.next();old.active=false;values.remove();}
-        return new Context(boxes.computeIfAbsent(owner,k->new Box()));
+        return new Context(boxes.computeIfAbsent(owner,k->new Box()),owner);
     }
     static synchronized void forget(String owner){
         if(owner==null){for(Box b:boxes.values())b.active=false;boxes.clear();}
         else{Box b=boxes.remove(owner);if(b!=null)b.active=false;}
     }
     public static Context capture(){Scope s=current.get();return s==null?null:s.context;}
+    static String owner(){Context c=capture();return c==null?null:c.owner;}
     public static synchronized void associate(VodConfig v){Context c=capture();if(c!=null)loads.put(v,c);}
     public static synchronized boolean owns(VodConfig v,String token){
         Context c=loads.get(v);return c!=null&&c.box.active&&c.box==boxes.get(LumiTrust.enc(LumiTrust.hash(token)));
     }
-    public static synchronized Scope config(VodConfig v){Context c=loads.get(v);return new Scope(c==null?new Context(local):c,"config");}
+    public static synchronized Scope config(VodConfig v){Context c=loads.get(v);return new Scope(c==null?new Context(local,null):c,"config");}
     public static Scope request(String token,String stage){return new Scope(create(LumiTrust.traceOwner(token)),stage);}
     public static Scope carry(Context c){return new Scope(c,null);}
     public static final class Scope implements AutoCloseable{

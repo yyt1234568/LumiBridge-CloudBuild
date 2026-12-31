@@ -8,7 +8,7 @@ import os
 
 HERE = Path(__file__).resolve().parent
 PACKAGE = "com.fongmi.android.tv.server.process"
-NAMES = ["LumiGiteeFallback", "LumiGiteeHttp", "LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
+NAMES = ["LumiGiteePins", "LumiGiteeFallback", "LumiGiteeHttp", "LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
 
 def edit_once(text, old, new):
     if text.count(new) == 1: return text
@@ -40,7 +40,9 @@ def prepare(root, check=False):
     vod=file("app/src/main/java/com/fongmi/android/tv/api/config/VodConfig.java")
     v=vod.read_text()
     begin='String spider = this.spider = Json.safeString(object, "spider");'
-    v=edit_once(v,begin,begin+'\n        '+PACKAGE+'.LumiDiagnostics.began(this, spider);')
+    v=edit_once(v,begin,'String originalSpider = Json.safeString(object, "spider");\n        String spider = this.spider = '+PACKAGE+'.LumiDiagnostics.began(this, originalSpider);')
+    site='setSites(Json.safeListElement(object, "sites").stream().map(e -> Site.objectFrom(e, spider)).distinct().collect(Collectors.toCollection(ArrayList::new)));'
+    v=edit_once(v,site,site+'\n        if (!spider.equals(originalSpider)) getSites().forEach(item -> { if (originalSpider.equals(item.getJar())) item.setJar(spider); });')
     caught='} catch (RuntimeException e) {\n            part("jar");'
     v=edit_once(v,caught,caught+'\n            '+PACKAGE+'.LumiDiagnostics.failed(this, spider, e);')
     trace=PACKAGE+".LumiTrace"
@@ -111,6 +113,100 @@ def prepare(root, check=False):
                     }}""")
     cached='if (sha != null) {\n                load(key, target, sha);'
     j=edit_once(j,cached,cached+'\n                '+trace+'.cache("cache_preferred_verified",true);')
+    # The approved *new* object receives its own virtual loader identity and isolated disk paths.
+    # Neither successful fallback bytes nor their marker can enter the original raw-URL cache.
+    pin=PACKAGE+".LumiGiteePins"
+    parse='public void parseJar(String key, String jar, boolean preferCached) {\n        checkCancellation();'
+    j=edit_once(j,parse,parse+f"""
+        if ({pin}.virtual(jar)) {{
+            {pin}.Binding hold={pin}.active(jar);
+            if(hold==null)throw new IllegalStateException("固定备用插件未获授权",new IOException("pin_required"));
+            Object fixedLock=locks.computeIfAbsent(key,k -> new Object());
+            synchronized(fixedLock) {{
+                checkCancellation();
+                if(!{pin}.still(hold))throw new IllegalStateException("固定备用插件未获授权",new IOException("pin_required"));
+                if(loaders.containsKey(key))return;
+                long now=android.os.SystemClock.elapsedRealtime();
+                RuntimeException recent=jarFailures.recent(key,now);
+                if(recent!=null)throw new RecentJarFailure(recent);
+                lumiFixedKeys.put(key,jar);
+                try {{ lumiFixed(key,hold); }}
+                catch(IllegalStateException error) {{
+                    if(downloadFailed(error))logAnswered(jarFailures.failed(key,now,error),"failed");
+                    throw error;
+                }}
+                logAnswered(jarFailures.loaded(key),"loaded");
+                return;
+            }}
+        }}""")
+    method='    private static final long REFRESH_DELAY_MS = 10_000;'
+    j=edit_once(j,method,f"""    private void lumiFixed(String key,{pin}.Binding hold) {{
+        try ({trace}.Span span={trace}.span("jar_download")) {{
+            try {{
+                // Preserve original HTTPS request, including its original query. Its cache is separate too.
+                JarArtifact.load(Path.jar("lumi-fixed-primary:"+hold.id),key+"-primary","",System.currentTimeMillis(),destination -> {{
+                    if(!{pin}.still(hold))throw new IOException("pin_required");
+                    try {{ Download.create(hold.address,destination).verifiedTransport().timeout(15_000).maxBytes(32*1024*1024).get(); }}
+                    catch(RuntimeException e) {{preserveCancellation(e);checkCancellation();if(e.getCause() instanceof IOException io)throw io;throw e;}}
+                }},(file,sha) -> {{
+                    if(!{pin}.still(hold))throw new IllegalStateException("固定备用插件未获授权",new IOException("pin_required"));
+                    load(key,file,sha);
+                }});
+                span.success();return;
+            }} catch(IOException original) {{
+                checkCancellation();
+                if(!{fallback}.targetFailure(original)) {{
+                    IllegalStateException failure=new IllegalStateException("源插件下载失败",original);span.fail(failure);throw failure;
+                }}
+                long started=android.os.SystemClock.elapsedRealtime();
+                java.util.concurrent.atomic.AtomicReference<{fallback}.Result> result=new java.util.concurrent.atomic.AtomicReference<>();
+                try {{
+                    JarArtifact.load(Path.jar("lumi-fixed-blob:"+hold.id),key+"-blob","",System.currentTimeMillis(),destination -> {{
+                        {fallback}.Result previous=result.get();
+                        if(previous!=null)throw new IOException("fixed object retry bounded");
+                        {fallback}.Result fixed={pin}.fetch(hold,destination,{api}::get);
+                        result.set(fixed);
+                        if(fixed!={fallback}.Result.OK)throw new IOException("fixed object unavailable");
+                    }},(file,sha)->{{
+                        if(!{pin}.verified(hold,file))throw new IllegalStateException("固定备用插件校验失败",new IOException("pin_required"));
+                        load(key,file,sha);
+                        {pin}.loaded(hold);
+                    }});
+                    {trace}.fallback("pin_used",started);span.success();return;
+                }} catch(IOException failed) {{
+                    checkCancellation();
+                    {fallback}.Result reason=result.get();
+                    if(reason==null)reason={fallback}.Result.PIN_FAILED;
+                    else if(reason=={fallback}.Result.OK)reason={fallback}.Result.ARCHIVE_INVALID;
+                    {pin}.failed(hold,reason);{trace}.fallback(reason.code,started);
+                    {fallback}.attach(original,reason);
+                    IllegalStateException failure=new IllegalStateException("源插件下载失败",original);span.fail(failure);throw failure;
+                }} catch(RuntimeException | Error failure) {{
+                    {pin}.failed(hold,{fallback}.Result.PIN_FAILED);{trace}.fallback("pin_failed",started);span.fail(failure);throw failure;
+                }}
+            }} catch(RuntimeException | Error failure) {{span.fail(failure);throw failure;}}
+        }}
+    }}
+
+"""+method)
+    # Access to existing cached instances must not survive cancellation of this grant.
+    spider='public Spider getSpider(String key, String api, String ext, String jar) {\n        checkCancellation();'
+    j=edit_once(j,spider,spider+f'\n        if(!{pin}.permitted(jar))throw new IllegalStateException("固定备用插件未获授权",new IOException("pin_required"));')
+    cache='public Spider cachedSpider(String key, String api, String ext, String jar) {'
+    j=edit_once(j,cache,cache+f'\n        if(!{pin}.permitted(jar))return null;')
+    hashed='public String loadedHash(String jar) {'
+    j=edit_once(j,hashed,hashed+f'\n        if(!{pin}.permitted(jar))return null;')
+    # The proxy fallback normally tries *all* previously loaded packages. A fixed package must
+    # not answer after its source/grant changed even if a loader was retained by upstream.
+    member='private final ConcurrentHashMap<String, Method> methods;'
+    j=edit_once(j,member,member+'\n    private final ConcurrentHashMap<String,String> lumiFixedKeys=new ConcurrentHashMap<>();')
+    j=edit_once(j,'methods.clear();','methods.clear();\n        lumiFixedKeys.clear();')
+    recentLoader='private DexClassLoader requireRecentLoader() {'
+    j=edit_once(j,recentLoader,recentLoader+f'\n        if(recent!=null&&!{pin}.permitted(lumiFixedKeys.get(recent)))throw new IllegalStateException("固定备用插件未获授权");')
+    proxy='Method method = recent != null ? methods.get(recent) : null;'
+    j=edit_once(j,proxy,f'Method method = recent != null && {pin}.permitted(lumiFixedKeys.get(recent)) ? methods.get(recent) : null;')
+    other='filter(e -> !e.getKey().equals(recent)).map(e -> proxyInvoke'
+    j=edit_once(j,other,f'filter(e -> !e.getKey().equals(recent)&&{pin}.permitted(lumiFixedKeys.get(e.getKey()))).map(e -> proxyInvoke')
     planned[jar]=j
     artifact=file("app/src/main/java/com/fongmi/android/tv/api/loader/JarArtifact.java")
     art=artifact.read_text()

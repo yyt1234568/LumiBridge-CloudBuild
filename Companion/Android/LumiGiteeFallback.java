@@ -25,12 +25,12 @@ public final class LumiGiteeFallback {
     static final int MAX_FILE=8*1024*1024;
     private static final int MAX_JSON=((MAX_FILE+2)/3)*4+262144;
     private static final long TIMEOUT=15000L;
-    private static final String CDN_DIGEST="aa40359ab0724e5927427564f53091b522b92202072bf7d5776ca11f0d6c0f42";
+    static final String CDN_DIGEST="aa40359ab0724e5927427564f53091b522b92202072bf7d5776ca11f0d6c0f42";
     public enum Result{
         OK("gitee_api_ok"), NOT_APPLICABLE("gitee_api_not_applicable"), NO_CHECKSUM("gitee_api_no_checksum"),
         DENIED("gitee_api_denied"), HTTP("gitee_api_http"), TLS("gitee_api_tls"), TIMEOUT("gitee_api_timeout"),
         MALFORMED("gitee_api_malformed"), TOO_LARGE("gitee_api_too_large"), MISMATCH("gitee_api_mismatch"),
-        IO("gitee_api_io"), ARCHIVE_INVALID("gitee_api_archive_invalid");
+        IO("gitee_api_io"), ARCHIVE_INVALID("gitee_api_archive_invalid"), PIN_REQUIRED("pin_required"), PIN_FAILED("pin_failed"), PIN_USED("pin_used");
         public final String code;Result(String code){this.code=code;}
     }
     public static final class Reply{
@@ -105,13 +105,19 @@ public final class LumiGiteeFallback {
         private String root(){return "https://gitee.com/api/v5/repos/"+encode(owner)+"/"+encode(repo);}
         URI contents(){return URI.create(root()+"/contents/"+encodedPath+"?ref="+encode(ref));}
         URI blob(String sha){return URI.create(root()+"/git/blobs/"+sha);}
+        URI repo(){return URI.create(root());}
+        URI branch(){return URI.create(root()+"/branches/"+encode(ref));}
+        URI commit(String sha){return URI.create(root()+"/commits/"+sha);}
+        URI tree(String sha){return URI.create(root()+"/git/trees/"+sha);}
     }
     private static String join(List<String> segments){StringBuilder out=new StringBuilder();for(String s:segments){if(out.length()>0)out.append('/');out.append(s);}return out.toString();}
-    static Plan plan(String address){
+    static Plan plan(String address){return plan(address,false);}
+    // Metadata for an explicitly selected new official object; the original query is never forwarded.
+    static Plan plan(String address,boolean candidate){
         try{
             if(address==null||address.length()>4096||!https(address))return null;
             URI u=URI.create(address);
-            if(!"gitee.com".equalsIgnoreCase(u.getHost())||(u.getPort()!=-1&&u.getPort()!=443)||u.getRawQuery()!=null)return null;
+            if(!"gitee.com".equalsIgnoreCase(u.getHost())||(u.getPort()!=-1&&u.getPort()!=443)||(!candidate&&u.getRawQuery()!=null))return null;
             String[] parts=u.getRawPath().split("/",-1);
             if(parts.length<6||!parts[0].isEmpty()||!"raw".equals(parts[3]))return null;
             String owner=segment(parts[1],true),repo=segment(parts[2],true),ref=segment(parts[4],true);
@@ -184,6 +190,37 @@ public final class LumiGiteeFallback {
     }
     private static String digest(String algorithm,byte[] prefix,byte[] bytes)throws Exception{
         MessageDigest d=MessageDigest.getInstance(algorithm);if(prefix!=null)d.update(prefix);return LumiSignatures.hex(d.digest(bytes));
+    }
+    /** Read an already selected immutable object, not the raw URL or a guessed replacement. */
+    static Result fixedBlob(Plan plan,String sha,int size,File target,Transport transport){
+        try{
+            if(plan==null||size<=0||size>MAX_FILE||!sha.matches("[a-f0-9]{40}|[a-f0-9]{64}"))return Result.MALFORMED;
+            long deadline=SystemClock.elapsedRealtime()+TIMEOUT;
+            Metadata m=get(transport,plan.blob(sha),deadline);
+            if(!sha.equals(m.sha)||m.size!=size)return Result.MISMATCH;
+            byte[] data=bytes(m);
+            String computed=digest(sha.length()==64?"SHA-256":"SHA-1",("blob "+size+"\0").getBytes(StandardCharsets.US_ASCII),data);
+            if(!sha.equals(computed))return Result.MISMATCH;
+            if(Thread.currentThread().isInterrupted()||SystemClock.elapsedRealtime()>=deadline)return Result.TIMEOUT;
+            try(OutputStream out=new FileOutputStream(target)){out.write(data);}
+            return Result.OK;
+        }catch(Rejected rejected){return rejected.result;}
+        catch(BoundExceeded big){return Result.TOO_LARGE;}
+        catch(IOException network){return tls(network)?Result.TLS:expired(network)?Result.TIMEOUT:Result.IO;}
+        catch(Exception invalid){return Result.IO;}
+    }
+    static boolean verifyFixed(File file,String sha,int size){
+        if(file==null||!file.isFile()||file.length()!=size||size<=0||size>MAX_FILE)return false;
+        try(InputStream in=new FileInputStream(file)){
+            MessageDigest md=MessageDigest.getInstance(sha.length()==64?"SHA-256":"SHA-1");
+            md.update(("blob "+size+"\0").getBytes(StandardCharsets.US_ASCII));
+            byte[] buffer=new byte[8192];int count,total=0;
+            while((count=in.read(buffer))!=-1){
+                if(Thread.currentThread().isInterrupted()||count>size-total)return false;
+                total+=count;md.update(buffer,0,count);
+            }
+            return total==size&&sha.equals(LumiSignatures.hex(md.digest()));
+        }catch(Exception invalid){return false;}
     }
     public static boolean targetFailure(IOException failure){LumiTransportEvidence e=LumiTransportEvidence.find(failure);return e!=null&&CDN_DIGEST.equals(e.hostDigest)&&e.port==443&&tls(failure);}
     public static Result recover(String source,String original,String declared,String expected,IOException failure,File target,Transport transport){
