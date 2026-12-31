@@ -8,7 +8,7 @@ import os
 
 HERE = Path(__file__).resolve().parent
 PACKAGE = "com.fongmi.android.tv.server.process"
-NAMES = ["LumiPlayerEvidence","LumiBridgePause","LumiSafeExitReceiver","LumiBridgeOrientation","LumiVerificationWindow","LumiGiteePins", "LumiGiteeFallback", "LumiGiteeHttp", "LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
+NAMES = ["LumiMediaContract","LumiRemoteParser","LumiPlayerEvidence","LumiBridgePause","LumiSafeExitReceiver","LumiBridgeOrientation","LumiVerificationWindow","LumiGiteePins", "LumiGiteeFallback", "LumiGiteeHttp", "LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
 
 def edit_once(text, old, new):
     if text.count(new) == 1: return text
@@ -85,6 +85,18 @@ def prepare(root, check=False):
         ('public JSONObject jsonExtMix(String flag, String key, String name, LinkedHashMap<String, HashMap<String, String>> jxs, String url) throws Throwable {',f'{pause}.requirePlugin();'),
         ('public void parseJar(String jar, BooleanSupplier recent, boolean preferCached) {\n        if (TextUtils.isEmpty(jar)) return;',f'{pause}.requirePlugin();')
     ]: bl=edit_once(bl,anchor,anchor+'\n        '+guard)
+    boundMarker='    public JSONObject jsonExt(String key, LinkedHashMap<String, String> jxs, String url) throws Throwable {'
+    bl=edit_once(bl,boundMarker,f"""    public JSONObject lumiJsonExtFor(String jar,String key,LinkedHashMap<String,String> jxs,String url) throws Throwable {{
+        {pause}.requirePlugin();
+        if(!{PACKAGE}.LumiGiteePins.permitted(jar)) throw new IllegalStateException("Approved plugin required");
+        return jarLoader.lumiJsonExtFor(Crypto.md5(jar),key,jxs,url);
+    }}
+    public JSONObject lumiJsonExtMixFor(String jar,String flag,String key,String name,LinkedHashMap<String,HashMap<String,String>> jxs,String url) throws Throwable {{
+        {pause}.requirePlugin();
+        if(!{PACKAGE}.LumiGiteePins.permitted(jar)) throw new IllegalStateException("Approved plugin required");
+        return jarLoader.lumiJsonExtMixFor(Crypto.md5(jar),flag,key,name,jxs,url);
+    }}
+"""+boundMarker)
     planned[baseLoader]=bl
 
     # Record the real official playback phases without changing provider decisions,
@@ -110,10 +122,21 @@ def prepare(root, check=False):
         'Result result = lumiDecodePlayer(playerContent);',2)
     sa=every(sa,'result.setUrl(Source.get().fetch(result));','result.setUrl(lumiExtractPlayer(result));',4)
     marker='    @NonNull\n    public static Result searchContent(@NonNull Site site, @NonNull String keyword, boolean quick, @NonNull String page) throws Exception {'
-    sa=edit_once(sa,marker,f"""    private static Result lumiDecodePlayer(String payload) throws Exception {{
+    sa=edit_once(sa,marker,f"""    // Remote quality is request-local; the original app's defaults remain unchanged.
+    private static final ThreadLocal<Integer> LUMI_QUALITY=new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> LUMI_BRIDGE=new ThreadLocal<>();
+    public static Result lumiPlayerContent(String key,String flag,String id,Integer quality) throws Exception {{
+        LUMI_QUALITY.set(quality);LUMI_BRIDGE.set(true);
+        try{{return playerContent(key,flag,id);}}finally{{LUMI_QUALITY.remove();LUMI_BRIDGE.remove();}}
+    }}
+    private static Result lumiDecodePlayer(String payload) throws Exception {{
         try {{
             Result result=App.gson().fromJson(ResourceResponseSchema.json(payload,false),Result.class).trans();
             if(result.getUrl().isEmpty())throw new IOException("Player URL unavailable");
+            if(Boolean.TRUE.equals(LUMI_BRIDGE.get())){{
+                {PACKAGE}.LumiMediaContract.requireUnprotected(result);
+                {PACKAGE}.LumiMediaContract.chooseQuality(result,LUMI_QUALITY.get());
+            }}
             return result;
         }}catch(Exception failure){{throw {evidence}.mark(failure,"provider_response","plugin_response_schema");}}
     }}
@@ -275,6 +298,25 @@ def prepare(root, check=False):
     j=edit_once(j,other,f'filter(e -> !e.getKey().equals(recent)&&{pin}.permitted(lumiFixedKeys.get(e.getKey()))).map(e -> proxyInvoke')
     beforeExecute='private void load(String key, File file, String sha) {'
     j=edit_once(j,beforeExecute,beforeExecute+'\n        '+PACKAGE+'.LumiBridgePause.requirePlugin();')
+    marker="    private DexClassLoader requireRecentLoader() {"
+    j=edit_once(j,marker,"""    private DexClassLoader lumiBoundLoader(String key) {
+        DexClassLoader loader=loaders.get(key);
+        if(loader==null)throw new IllegalStateException("Assigned parser package unavailable");
+        return loader;
+    }
+    public JSONObject lumiJsonExtFor(String jarKey,String key,LinkedHashMap<String,String> jxs,String url) throws Throwable {
+        if(!key.matches("[A-Za-z_][A-Za-z0-9_]{0,63}"))throw new IllegalArgumentException("Parser class invalid");
+        Class<?> clz=lumiBoundLoader(jarKey).loadClass("com.github.catvod.parser.Json"+key);
+        Method method=clz.getMethod("parse",LinkedHashMap.class,String.class);
+        return (JSONObject)method.invoke(null,jxs,url);
+    }
+    public JSONObject lumiJsonExtMixFor(String jarKey,String flag,String key,String name,LinkedHashMap<String,HashMap<String,String>> jxs,String url) throws Throwable {
+        if(!key.matches("[A-Za-z_][A-Za-z0-9_]{0,63}"))throw new IllegalArgumentException("Parser class invalid");
+        Class<?> clz=lumiBoundLoader(jarKey).loadClass("com.github.catvod.parser.Mix"+key);
+        Method method=clz.getMethod("parse",LinkedHashMap.class,String.class,String.class,String.class);
+        return (JSONObject)method.invoke(null,jxs,name,flag,url);
+    }
+"""+marker)
     planned[jar]=j
     artifact=file("app/src/main/java/com/fongmi/android/tv/api/loader/JarArtifact.java")
     art=artifact.read_text()

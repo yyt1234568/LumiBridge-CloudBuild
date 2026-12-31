@@ -35,13 +35,30 @@ public final class LumiSources implements Process {
     // also serialize because the upstream extractor has process-global state.
     static final ReentrantReadWriteLock SOURCE = new ReentrantReadWriteLock(true);
     static final Semaphore PLAY = new Semaphore(1,true);
+    // Explicit local Android playback/verification session. No remote command can enter or leave it.
+    private static volatile boolean localPlayback;
+    static boolean localPlayback(){return localPlayback||LumiTrust.prefs().getBoolean("localPlaybackActive",false);}
+    static boolean beginLocalPlayback(){
+        if(!SOURCE.writeLock().tryLock())return false;
+        try{
+            if(localPlayback()||LumiBridgePause.paused()||LumiRemoteParser.pending()||SWITCH.availablePermits()==0
+                    ||SourceManager.busy()||restoreBusy())return false;
+            if(!LumiTrust.prefs().edit().putBoolean("localPlaybackActive",true).commit())return false;
+            clearGrants();localPlayback=true;return true;
+        }finally{SOURCE.writeLock().unlock();}
+    }
+    static void endLocalPlayback(){
+        clearGrants();
+        if(LumiTrust.prefs().edit().remove("localPlaybackActive").commit())localPlayback=false;
+    }
+
     private static String sourceId(){String url=VodConfig.getUrl();return url==null||url.isEmpty()?"":LumiTrust.enc(LumiTrust.hash(url));}
     static String siteRoute(String scope,String key){return "s-v2-"+scope+"-"+label(key);}
     private static final class SourceScope {
         final VodConfig config=VodConfig.get();
         final String id=sourceId();
         final long revision=VodConfig.getDiscoveryRevision();
-        boolean current(){return config!=null&&VodConfig.get()==config&&revision==VodConfig.getDiscoveryRevision()&&id.equals(sourceId())&&!SourceManager.busy()&&!restoreBusy();}
+        boolean current(){return config!=null&&VodConfig.get()==config&&revision==VodConfig.getDiscoveryRevision()&&id.equals(sourceId())&&!SourceManager.busy()&&!restoreBusy()&&!localPlayback();}
     }
     static volatile String lastSiteFailure = "";
     private static volatile SiteDiagnostic latestSite;
@@ -60,7 +77,7 @@ public final class LumiSources implements Process {
     }
     public static synchronized boolean upstreamAllowed(IHTTPSession s,String path){
         String raw=s.getRemoteIpAddress();if("127.0.0.1".equals(raw)||"::1".equals(raw)||"0:0:0:0:0:0:0:1".equals(raw)||"::ffff:127.0.0.1".equalsIgnoreCase(raw))return true;
-        if(LumiBridgePause.paused()||!LumiBridgeService.active||s.getMethod()!=NanoHTTPD.Method.GET||hasOrigin(s))return false;
+        if(LumiBridgePause.paused()||localPlayback()||!LumiBridgeService.active||s.getMethod()!=NanoHTTPD.Method.GET||hasOrigin(s))return false;
         String peer=LumiTrust.ipv4(raw);if(peer.isEmpty())return false;
         String key=peer+" "+path+"?"+(s.getQueryParameterString()==null?"":s.getQueryParameterString());
         Long end=grants.get(key);return end!=null&&SystemClock.elapsedRealtime()<end;
@@ -113,7 +130,7 @@ public final class LumiSources implements Process {
     }
     static void rewriteSite(JsonObject result,boolean play,String lan,String peer){
         if(play){
-            urlFields(result,lan,peer,"url");
+            urlFields(result,lan,peer,"url","artwork");
             for(String key:new String[]{"subs","danmaku"})for(JsonObject row:rows(result,key))urlField(row,"url",lan,peer);
         }else{
             for(JsonObject row:rows(result,"list"))urlFields(row,lan,peer,"vod_pic","vod_pic_thumb","vod_pic_slide");
@@ -141,15 +158,21 @@ public final class LumiSources implements Process {
     private static void bounded(String value,int max)throws IOException{
         if(value==null||value.getBytes(StandardCharsets.UTF_8).length>max)throw new IOException("Bridge response bound");
     }
-    static JsonObject detailResult(Result result)throws IOException{
+    static JsonObject catalogResult(Result result)throws IOException{
         String raw=result.toString();bounded(raw,MAX_JSON_BYTES);
-        JsonObject item=new JsonParser().parse(raw).getAsJsonObject();List<Vod> vods=result.getList();
+        JsonObject item=new JsonParser().parse(raw).getAsJsonObject();
+        LumiMediaContract.cards(result,item);return item;
+    }
+    static JsonObject detailResult(Result result)throws IOException{
+        JsonObject item=catalogResult(result);List<Vod> vods=result.getList();
         JsonElement e=item.get("list");
         if(vods.isEmpty()&&(e==null||e.isJsonNull())){item.add("list",new JsonArray());return item;}
         if(e==null||!e.isJsonArray()||e.getAsJsonArray().size()!=vods.size())throw new IOException("Bridge detail schema");
         int total=0;
         for(int i=0;i<vods.size();i++){
-            JsonArray lines=new JsonArray();List<Flag> actual=vods.get(i).getFlags();
+            JsonArray lines=new JsonArray();
+            if(vods.get(i).isAction()){e.getAsJsonArray().get(i).getAsJsonObject().add("bridge_lines",lines);continue;}
+            List<Flag> actual=vods.get(i).getFlags();
             if(actual.size()>128)throw new IOException("Bridge detail bound");
             for(Flag flag:actual){
                 if(flag==null)throw new IOException("Bridge detail flag");
@@ -193,7 +216,7 @@ public final class LumiSources implements Process {
     }
     static boolean visible(Site site){return site!=null&&Integer.valueOf(3).equals(site.getType())&&!site.isHide()&&site.getKey()!=null&&!site.getKey().isEmpty();}
     static JsonElement tree(Object value){if(value instanceof Collection)return JSON.toJsonTree(new ArrayList<>((Collection<?>)value));if(value instanceof Map)return JSON.toJsonTree(new LinkedHashMap<>((Map<?,?>)value));return JSON.toJsonTree(value);}
-    static JsonArray parses(VodConfig v){JsonArray a=new JsonArray();if(v!=null&&v.getParses()!=null)for(com.fongmi.android.tv.bean.Parse p:v.getParses()){if(p==null)continue;JsonObject j=new JsonObject();j.addProperty("name",p.getName());j.addProperty("type",p.getType());j.addProperty("url",p.getUrl());if(p.getHeader()!=null)j.add("header",tree(p.getHeader()));a.add(j);}return a;}
+    static JsonArray parses(VodConfig v){return LumiRemoteParser.manifest(v,sourceId());}
     static JsonArray rules(VodConfig v){JsonArray a=new JsonArray();if(v!=null&&v.getRules()!=null)for(Rule r:v.getRules()){if(r==null)continue;JsonObject j=new JsonObject();j.addProperty("name",r.getName());j.add("hosts",tree(r.getHosts()));j.add("regex",tree(r.getRegex()));j.add("exclude",tree(r.getExclude()));a.add(j);}return a;}
     static JsonArray groups(Live live){
         JsonArray groups=new JsonArray();
@@ -241,7 +264,8 @@ public final class LumiSources implements Process {
         boolean locked=false;
         try{
             if(!(locked=SOURCE.writeLock().tryLock(1,TimeUnit.SECONDS)))return error(Status.CONFLICT,"busy");
-            if(SourceManager.busy()||restoreBusy())return error(Status.CONFLICT,"busy");
+            if(localPlayback())return error(Status.CONFLICT,"local_playback_active");
+            if(SourceManager.busy()||restoreBusy()||LumiRemoteParser.pending())return error(Status.CONFLICT,"busy");
             clearGrants();
             CompletableFuture<String> result=new CompletableFuture<>();
             java.util.concurrent.atomic.AtomicReference<VodConfig> attempt=new java.util.concurrent.atomic.AtomicReference<>();
@@ -296,7 +320,8 @@ public final class LumiSources implements Process {
         boolean locked=false;java.util.concurrent.locks.Lock sourceLock="candidate".equals(action)?SOURCE.readLock():SOURCE.writeLock();
         try{
             if(!(locked=sourceLock.tryLock(1,TimeUnit.SECONDS)))return error(Status.CONFLICT,"busy");
-            if(SourceManager.busy()||restoreBusy())return error(Status.CONFLICT,"busy");
+            if(localPlayback())return error(Status.CONFLICT,"local_playback_active");
+            if(SourceManager.busy()||restoreBusy()||LumiRemoteParser.pending())return error(Status.CONFLICT,"busy");
             SourceScope scope=new SourceScope();
             LumiGiteePins.Context current=LumiDiagnostics.currentPinContext();
             if(current==null||!current.matches(sd,dd))return error(Status.CONFLICT,"pin_mismatch");
@@ -325,7 +350,7 @@ public final class LumiSources implements Process {
         if(!SOURCE.writeLock().tryLock())return;
         try {
         VodConfig config=VodConfig.get();
-        if(LumiBridgePause.paused()||!LumiBridgeService.active||SourceManager.busy()||SWITCH.availablePermits()==0||restoreBusy()
+        if(LumiBridgePause.paused()||!LumiBridgeService.active||SourceManager.busy()||SWITCH.availablePermits()==0||restoreBusy()||LumiRemoteParser.pending()||localPlayback()
                 ||config==null||config.getSites()!=null&&!config.getSites().isEmpty())return;
         restoreUntil=SystemClock.elapsedRealtime()+60000;
         final long owner=restoreUntil;
@@ -379,6 +404,8 @@ public final class LumiSources implements Process {
             // Status, identity/pairing and permission revocation remain accessible.
             if(LumiBridgePause.paused()&&(siteCall||route.equals("switch")||route.equals("pinCandidate")||route.equals("pinApprove")))
                 return error(Status.CONFLICT,LumiBridgePause.reason());
+            if(localPlayback()&&(siteCall||route.equals("config")||route.equals("switch")||route.equals("pinCandidate")||route.equals("pinApprove")||route.equals("pinRevoke")))
+                return error(Status.CONFLICT,"local_playback_active");
             if(post&&"switch".equals(route))requestTrace=LumiTrace.request(token,"switch");
             else if(post&&"switchChallenge".equals(route))requestTrace=LumiTrace.request(token,"switch_challenge");
             else if(post&&Arrays.asList("pinCandidate","pinApprove","pinRevoke").contains(route))
@@ -410,7 +437,7 @@ public final class LumiSources implements Process {
             }
             if(!get)return error(Status.METHOD_NOT_ALLOWED,"method");
             if(route.equals("status")){
-                JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.6.1");j.addProperty("build",23);j.addProperty("subscriptionGrant",cap);
+                JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.7.0");j.addProperty("build",24);j.addProperty("subscriptionGrant",cap);
                 SiteDiagnostic site=latestSite;
                 j.addProperty("lastSiteFailure","pending".equals(cap)||site==null||site.config!=v||!site.owner.equals(LumiTrust.enc(LumiTrust.hash(token)))?"":site.problem.detail);
                 if(!"pending".equals(cap)){
@@ -418,7 +445,7 @@ public final class LumiSources implements Process {
                     if(!j.has("tlsDiagnostic")&&site!=null&&site.config==v&&site.owner.equals(LumiTrust.enc(LumiTrust.hash(token)))&&site.problem.tls!=null)j.add("tlsDiagnostic",site.problem.tls);
                     if(!j.has("artifactFallback")&&site!=null&&site.config==v&&site.owner.equals(LumiTrust.enc(LumiTrust.hash(token)))&&site.problem.fallback!=null)j.addProperty("artifactFallback",site.problem.fallback.code);
                     j.add("diagnosticJournal",LumiTrace.journal(token));j.add("diagnosticContext",LumiDiagnostics.deviceContext());
-                    j.addProperty("pluginPaused",LumiBridgePause.paused());
+                    j.addProperty("pluginPaused",LumiBridgePause.paused());j.addProperty("localPlaybackActive",localPlayback());
                     if(LumiBridgePause.paused()){
                         j.addProperty("jarReady",false);j.addProperty("jarState","failed");
                         j.addProperty("jarError",LumiBridgePause.reason());j.addProperty("pauseReason",LumiBridgePause.reason());
@@ -430,11 +457,14 @@ public final class LumiSources implements Process {
                 Map<String,String> params=s.getParms();boolean player=siteCall&&params.containsKey("play"),playing=false,locked=false;
                 try{
                     if(player&&!(playing=PLAY.tryAcquire(100,TimeUnit.MILLISECONDS)))return error(Status.SERVICE_UNAVAILABLE,"busy");
+                    if(player&&LumiRemoteParser.pending())return error(Status.SERVICE_UNAVAILABLE,"busy");
                     if(!(locked=SOURCE.readLock().tryLock(1,TimeUnit.SECONDS)))return error(Status.SERVICE_UNAVAILABLE,"busy");
+                    if(localPlayback())return error(Status.CONFLICT,"local_playback_active");
                     SourceScope scope=new SourceScope();
                     if(!scope.current())return error(Status.CONFLICT,"source_changed");
                     if(route.equals("config")){
                         JsonObject j=new JsonObject();if(!scope.id.isEmpty())j.addProperty("sourceId",scope.id);
+                        j.add("bridgeCapabilities",LumiRemoteParser.capabilities());
                         j.add("sites",siteList(scope.config));j.add("parses",parses(scope.config));j.add("rules",rules(scope.config));j.add("lives",lives(LiveConfig.get()));
                         if(!scope.current())return error(Status.CONFLICT,"source_changed");
                         rewriteConfig(j,lan,peer);if(!scope.current()){clearGrants();return error(Status.CONFLICT,"source_changed");}
@@ -458,7 +488,7 @@ public final class LumiSources implements Process {
         try {
             if(LumiBridgePause.paused())return error(Status.CONFLICT,LumiBridgePause.reason());
             if(!LumiGiteePins.permitted(site.getJar()))return error(Status.CONFLICT,"pin_required");
-            String raw=query(site,params);boolean player=params.containsKey("play");
+            String raw=query(scope,site,params);boolean player=params.containsKey("play");
             if(!scope.current())return error(Status.CONFLICT,"source_changed");
             try{
                 bounded(raw,MAX_JSON_BYTES);
@@ -477,7 +507,10 @@ public final class LumiSources implements Process {
             LumiDiagnostics.Problem f=LumiDiagnostics.failure(failure,"plugin");LumiTrace.failure(failure);
             lastSiteFailure=f.detail;latestSite=new SiteDiagnostic(scope.config,token,f);
             JsonObject reply=new JsonObject();reply.addProperty("ok",false);reply.addProperty("error",f.code);
-            f.addTo(reply);LumiDiagnostics.describePin(reply,token);return reply(Status.INTERNAL_ERROR,reply.toString());
+            f.addTo(reply);LumiDiagnostics.describePin(reply,token);
+            if("drm_required".equals(f.code))reply.addProperty("drmRequired",true);
+            Status outcome=Arrays.asList("parser_unknown","parser_interactive_required","parser_https_required","parser_unavailable","parser_provider_selected","parser_redirect_required","quality_unavailable","drm_required").contains(f.code)?Status.CONFLICT:"parser_timeout".equals(f.code)?Status.REQUEST_TIMEOUT:Status.INTERNAL_ERROR;
+            return reply(outcome,reply.toString());
         }
     }
     static String pluginError(Throwable failure){return LumiDiagnostics.failure(failure).code;}
@@ -513,31 +546,41 @@ public final class LumiSources implements Process {
             }
         }return headers;
     }
-    private String query(Site site, Map<String,String> p) throws Exception {
+    private String query(SourceScope scope,Site site, Map<String,String> p) throws Exception {
         String key = site.getKey();
         String page = p.containsKey("pg") ? p.get("pg") : "1";
         if (p.containsKey("play")) {
+            LumiRemoteParser.Choice parser=LumiRemoteParser.choice(scope.config,scope.id,p.get("parserId"));
+            Integer quality=LumiMediaContract.quality(p);
             Result result;
-            try{result=SiteApi.playerContent(key,p.containsKey("flag")?p.get("flag"):"",p.get("play"));}
+            try{result=SiteApi.lumiPlayerContent(key,p.containsKey("flag")?p.get("flag"):"",p.get("play"),quality);}
             catch(Exception failed){throw LumiPlayerEvidence.mark(failed,"plugin_call","plugin_call_failed");}
             catch(LinkageError failed){throw LumiPlayerEvidence.mark(failed,"plugin_call","plugin_call_failed");}
+            if(result!=null&&result.getDrm()!=null)throw LumiRemoteParser.failure("drm_required","parser_select");
+            if(parser!=null&&!scope.current())throw LumiRemoteParser.failure("source_changed","parser_select");
+            LumiRemoteParser.Resolved parsed=parser==null?null:LumiRemoteParser.resolve(parser,scope.config,site,result);
             try {
             JsonObject item = new JsonObject();
             if(result==null||result.getRealUrl()==null||result.getRealUrl().isEmpty())throw new IOException("Player address unavailable");
-            item.addProperty("url", result.getRealUrl());
-            item.addProperty("parse", result.needParse() ? 1 : 0);
-            item.add("header",playbackHeaders(result.getHeader()));
+            item.addProperty("url",parsed==null?result.getRealUrl():parsed.url);
+            item.addProperty("parse",parsed==null&&result.needParse()?1:0);
+            item.add("header",playbackHeaders(parsed==null?result.getHeader():parsed.headers));
+            if(parsed!=null)item.addProperty("parserId",parser.id);
             item.add("danmaku",tree(result.getDanmaku()));
-            // Older upstream Result models may have no subtitle property. Optional
-            // data must never prevent delivery of the valid playback URL and headers.
-            try{exportSubs(tree(result),item);}catch(RuntimeException ignored){}
+            LumiMediaContract.mediaFields(result,item);
+            JsonArray subtitles=new JsonArray();for(Sub sub:result.getSubs()){
+                if(sub==null||subtitles.size()>=96||sub.getUrl().isEmpty()||sub.getUrl().length()>8192)continue;
+                JsonObject track=new JsonObject();track.addProperty("url",sub.getUrl());
+                track.addProperty("name",LumiMediaContract.label(sub.getName(),"字幕",128));track.addProperty("lang",LumiMediaContract.label(sub.getLang(),"",128));
+                track.addProperty("format",LumiMediaContract.label(sub.getFormat(),"",128));track.addProperty("flag",sub.getFlag());subtitles.add(track);
+            }item.add("subs",subtitles);
             return item.toString();
             }catch(Exception failed){throw LumiPlayerEvidence.mark(failed,"bridge_encode","bridge_encode_failed");}
         }
         if (p.containsKey("ids")) return detailResult(SiteApi.detailContent(key,p.get("ids"))).toString();
         if (p.containsKey("wd")) {
             if (!site.isSearchable()) return "{\"list\":[]}";
-            return SiteApi.searchContent(site,p.get("wd"),"true".equals(p.get("quick"))&&site.isQuickSearch(),page).toString();
+            return catalogResult(SiteApi.searchContent(site,p.get("wd"),"true".equals(p.get("quick"))&&site.isQuickSearch(),page)).toString();
         }
         if (p.containsKey("t")) {
             HashMap<String,String> filters = new HashMap<>();
@@ -551,9 +594,9 @@ public final class LumiSources implements Process {
                     throw new InvalidFilters();
                 }
             }
-            return SiteApi.categoryContent(key,p.get("t"),page,true,filters).toString();
+            return catalogResult(SiteApi.categoryContent(key,p.get("t"),page,true,filters)).toString();
         }
-        return SiteApi.homeContent(site).toString();
+        return catalogResult(SiteApi.homeContent(site)).toString();
     }
 }
 

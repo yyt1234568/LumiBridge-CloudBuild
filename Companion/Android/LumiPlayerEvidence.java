@@ -6,8 +6,8 @@ import java.util.*;
 /** Fixed, typed playback-stage evidence. Never carries an arbitrary provider string. */
 public final class LumiPlayerEvidence {
     private LumiPlayerEvidence(){}
-    static final Set<String> STAGES=new HashSet<>(Arrays.asList("plugin_call","provider_response","source_extract","bridge_encode"));
-    static final Set<String> CODES=new HashSet<>(Arrays.asList("plugin_call_failed","plugin_response_schema","plugin_extract_failed","bridge_encode_failed","provider_refused","provider_verification_required","provider_login_required","provider_resource_missing"));
+    static final Set<String> STAGES=new HashSet<>(Arrays.asList("plugin_call","provider_response","source_extract","bridge_encode","parser_select","parser_fetch","parser_response","parser_plugin"));
+    static final Set<String> CODES=new HashSet<>(Arrays.asList("plugin_call_failed","plugin_response_schema","plugin_extract_failed","bridge_encode_failed","provider_refused","provider_verification_required","provider_login_required","provider_resource_missing","parser_unknown","parser_interactive_required","parser_https_required","parser_unavailable","parser_failed","parser_timeout","parser_provider_selected","parser_response_schema","parser_redirect_required","quality_unavailable","drm_required","busy"));
     public static final class Signal extends Exception {
         final String stage,code;final Integer providerStatus;
         private Signal(String stage,String code,Integer status){

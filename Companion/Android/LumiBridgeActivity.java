@@ -12,7 +12,8 @@ import com.fongmi.android.tv.api.config.VodConfig;
 import java.util.*;
 /** Separate Leanback launcher; no touchscreen or Google services required. */
 public final class LumiBridgeActivity extends Activity {
-    private final Handler ui=new Handler(Looper.getMainLooper());private TextView status,code;private Button approveDevice,diagnosticSwitch,diagnosticOpen,pausePlugins,orientation;private LinearLayout box;private ScrollView scroll;private LumiVerificationWindow verification;
+    private static final int LOCAL_PLAYBACK=2401;
+    private final Handler ui=new Handler(Looper.getMainLooper());private TextView status,code;private Button approveDevice,diagnosticSwitch,diagnosticOpen,pausePlugins,orientation,localExit;private LinearLayout box;private ScrollView scroll;private LumiVerificationWindow verification;
     private int dp(int n){return Math.round(getResources().getDisplayMetrics().density*n);}
     private void title(String s,int sp){TextView t=new TextView(this);t.setText(s);t.setTextSize(sp);t.setTextColor(Color.WHITE);box.addView(t);}
     private TextView info(){TextView v=new TextView(this);v.setTextSize(21);v.setTextColor(Color.WHITE);box.addView(v);return v;}
@@ -20,10 +21,12 @@ public final class LumiBridgeActivity extends Activity {
     @Override public void onCreate(Bundle b){
         super.onCreate(b);scroll=new ScrollView(this);scroll.setFillViewport(true);box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setBackgroundColor(Color.rgb(19,27,38));scroll.addView(box);setContentView(scroll);layoutFor(getResources().getConfiguration());
         verification=new LumiVerificationWindow(this,()->LumiBridgePause.exitLocal(this,true));
-        title("LumiBridge · 电视解析节点 0.6.1 (23)",30);status=info();code=info();
+        title("LumiBridge · 电视解析节点 0.7.0 (24)",30);status=info();code=info();
         title("新设备配对时只核对一次设备指纹并确认订阅控制权限；之后由该设备自动选择订阅。第三方插件可能在本机运行。仅限可信设备及家庭网。",16);
         btn("开启 / 重启转接服务",()->{LumiTrust.prefs().edit().putBoolean("enabled",true).apply();LumiBridgeService.start(this);}).requestFocus();
         pausePlugins=btn("暂停插件并安全退出",this::pauseOrResume);
+        btn("在本机打开官方影视仓界面（手动登录 / 验证 / 播放）",this::openLocalPlayback);
+        localExit=btn("确认已关闭本机官方界面，恢复远程解析",this::recoverLocalPlayback);
         orientation=btn("屏幕方向：自动",this::chooseOrientation);
         btn("关闭管理页面（转接服务继续运行）",this::finish);
         btn("刷新 6 位配对码（10 分钟有效）",()->{LumiTrust.refresh();refresh();});
@@ -50,6 +53,31 @@ public final class LumiBridgeActivity extends Activity {
         if(!LumiTrust.prefs().contains("enabled")){LumiTrust.prefs().edit().putBoolean("enabled",true).apply();LumiTrust.refresh();}
         if(LumiTrust.prefs().getBoolean("enabled",false))LumiBridgeService.start(this);
         applyOrientation();
+    }
+    private void openLocalPlayback(){
+        if(LumiBridgePause.paused()){Toast.makeText(this,"插件已暂停，请确认安全后手动恢复",Toast.LENGTH_LONG).show();return;}
+        new AlertDialog.Builder(this).setTitle("打开本机官方播放界面")
+            .setMessage("仅在安卓本机按片源要求完成登录、验证码或播放操作。进入时暂时停止 Apple TV 远程解析与切源；本机可手动改变站点及订阅，电视端旧请求会拒绝或刷新。返回本页后恢复。不会把需要网页交互或 DRM 的结果自动转为电视可播放地址。")
+            .setPositiveButton("在本机打开",(d,w)->{
+                if(!LumiSources.beginLocalPlayback()){Toast.makeText(this,"还有解析或切源任务，完成后再打开",Toast.LENGTH_LONG).show();return;}
+                try{
+                    // Both pinned upstream flavors expose this exact same-package activity.
+                    Intent nativeUI=new Intent();nativeUI.setClassName(getPackageName(),"com.fongmi.android.tv.ui.activity.HomeActivity");
+                    startActivityForResult(nativeUI,LOCAL_PLAYBACK);
+                }catch(RuntimeException unavailable){LumiSources.endLocalPlayback();Toast.makeText(this,"当前安卓版本没有可打开的本机播放界面",Toast.LENGTH_LONG).show();}
+                refresh();
+            }).setNegativeButton("取消",null).show();
+    }
+    private void recoverLocalPlayback(){
+        if(!LumiSources.localPlayback())return;
+        new AlertDialog.Builder(this).setTitle("恢复远程解析")
+            .setMessage("仅在已完全退出官方影视仓播放/验证界面后确认。若仍在使用，请先返回并关闭该界面。不会主动改变本机订阅或重新执行验证。")
+            .setPositiveButton("本机已关闭，恢复",(d,w)->{LumiSources.endLocalPlayback();refresh();})
+            .setNegativeButton("取消",null).show();
+    }
+    @Override protected void onActivityResult(int request,int result,Intent data){
+        super.onActivityResult(request,result,data);
+        if(request==LOCAL_PLAYBACK){LumiSources.endLocalPlayback();refresh();}
     }
     private boolean television(){
         return (getResources().getConfiguration().uiMode & Configuration.UI_MODE_TYPE_MASK)==Configuration.UI_MODE_TYPE_TELEVISION;
@@ -134,6 +162,8 @@ public final class LumiBridgeActivity extends Activity {
         pausePlugins.setText(paused?"恢复第三方插件（手动）":"暂停插件并安全退出");
         orientation.setText("屏幕方向："+orientationLabel(LumiBridgeOrientation.selected()));
         if(paused)status.append("\n第三方插件已安全暂停，配对和固定备用授权均保留；请手动恢复。");
+        localExit.setVisibility(LumiSources.localPlayback()?android.view.View.VISIBLE:android.view.View.GONE);
+        if(LumiSources.localPlayback())status.append("\n本机官方播放界面使用中，返回后恢复远程解析。");
         String siteFailure = LumiSources.lastSiteFailure;
         if (!siteFailure.isEmpty()) status.append("\n最近片源错误：" + siteFailure);
         boolean diagnostics=LumiTrust.prefs().getBoolean("displayDiagnostics",false);

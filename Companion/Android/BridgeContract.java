@@ -492,6 +492,77 @@ public final class BridgeContract{
         expect(!mediaHeaders.has("Authorization")&&!mediaHeaders.has("X-Private"),"arbitrary auth headers not forwarded");
         Map<String,String> injected=new LinkedHashMap<>();injected.put("Accept","video/*\r\nCookie: injected");injected.put("Accept-Language","fr");injected.put("accept-language","en");injected.put("User-Agent",String.join("",Collections.nCopies(2049,"a")));
         JsonObject cleaned=LumiSources.playbackHeaders(injected);expect(cleaned.entrySet().size()==1&&cleaned.get("Accept-Language").getAsString().equals("fr"),"injected oversized duplicate header inputs fail safely");
+        // v24 parser manifest, quality selection, actual card metadata and explicit refusal boundaries.
+        JsonObject capability=cfg.getAsJsonObject("bridgeCapabilities");
+        expect(capability.get("version").getAsInt()==24&&capability.get("multiQuality").getAsBoolean()&&!capability.get("webParser").getAsBoolean(),"truthful parser/media capability contract");
+        JsonArray parsers=cfg.getAsJsonArray("parses");expect(parsers.size()==5,"all official parser types represented");
+        for(JsonElement e:parsers){JsonObject parser=e.getAsJsonObject();expect(parser.get("bridgeParserId").getAsString().matches("[A-Za-z0-9_-]{43}")&&!parser.has("url")&&!parser.has("header"),"source-bound parser id without address or authentication");}
+        String webParser=parsers.get(0).getAsJsonObject().get("bridgeParserId").getAsString();
+        String extParser=parsers.get(2).getAsJsonObject().get("bridgeParserId").getAsString();
+        String mixParser=parsers.get(3).getAsJsonObject().get("bridgeParserId").getAsString();
+        params.clear();params.put("play","fixture");params.put("parserId",webParser);
+        int beforeUnsupported=com.fongmi.android.tv.api.SiteApi.lastPlayCount;
+        JsonObject unsupported=request(Method.GET,site,"");
+        expect(status==409&&"parser_interactive_required".equals(unsupported.get("error").getAsString())&&com.fongmi.android.tv.api.SiteApi.lastPlayCount==beforeUnsupported,"type0 unsupported without invoking plugin or WebView");
+        params.put("parserId",String.join("",Collections.nCopies(43,"a")));JsonObject staleParser=request(Method.GET,site,"");
+        expect(status==409&&"parser_unknown".equals(staleParser.get("error").getAsString()),"non-configured parser rejected");
+        params.remove("parserId");params.put("quality","1");JsonObject alternate=request(Method.GET,site,"");
+        expect(status==200&&alternate.get("qualityIndex").getAsInt()==1&&alternate.getAsJsonArray("qualities").size()==2&&alternate.get("url").getAsString().equals("https://media.invalid/other.mp4"),"explicit original quality selected before extraction");
+        expect(!alternate.getAsJsonArray("qualities").toString().contains("https")&&!alternate.getAsJsonArray("qualities").toString().contains("proxy"),"only quality labels and indexes exported");
+        expect(alternate.get("position").getAsLong()==1234L&&alternate.get("format").getAsString().equals("video/mp4")&&alternate.getAsJsonArray("subs").get(0).getAsJsonObject().get("flag").getAsInt()==2,"official start position, format and subtitle flags");
+        params.put("quality","2");JsonObject missingQuality=request(Method.GET,site,"");
+        expect(status==409&&"quality_unavailable".equals(missingQuality.get("error").getAsString()),"unavailable quality explicitly refused");
+        params.remove("quality");params.put("play","fixture-drm");JsonObject drm=request(Method.GET,site,"");
+        expect(status==409&&drm.get("drmRequired").getAsBoolean()&&!drm.has("url"),"DRM not bypassed or misreported as direct media");
+        params.clear();params.put("ids","fixture-folder");JsonObject folder=request(Method.GET,site,"").getAsJsonArray("list").get(0).getAsJsonObject();
+        expect(folder.getAsJsonObject("bridge_card").get("kind").getAsString().equals("folder")&&folder.get("vod_id").getAsString().equals(com.fongmi.android.tv.api.SiteApi.DETAIL_VOD_ID),"official folder kind and opaque category id");
+        params.put("ids","fixture-action");JsonObject action=request(Method.GET,site,"").getAsJsonArray("list").get(0).getAsJsonObject();
+        expect("action".equals(action.getAsJsonObject("bridge_card").get("kind").getAsString())&&!action.has("action")&&!action.has("vod_play_url")&&action.getAsJsonArray("bridge_lines").size()==0,"action metadata only, executable command removed");
+        String prevHash=com.fongmi.android.tv.api.loader.BaseLoader.hash;
+        try{
+            com.fongmi.android.tv.api.loader.BaseLoader.hash="fixture-verified-package";
+            params.clear();params.put("play","fixture");params.put("flag","fixture+%&=汉");params.put("parserId",extParser);
+            JsonObject extended=request(Method.GET,site,"");
+            expect(status==200&&extended.get("url").getAsString().equals("https://media.invalid/parser.mp4")&&extended.get("parse").getAsInt()==0&&"fixture.jar".equals(com.fongmi.android.tv.api.loader.BaseLoader.lastJar),"selected type2 uses exact approved site package");
+            params.put("parserId",mixParser);JsonObject mixed=request(Method.GET,site,"");
+            expect(status==200&&mixed.get("url").getAsString().equals("https://media.invalid/mix.mp4")&&"fixture+%&=汉".equals(com.fongmi.android.tv.api.loader.BaseLoader.lastFlag),"type3 uses exact source flag and package");
+        }finally{com.fongmi.android.tv.api.loader.BaseLoader.hash=prevHash;}
+        com.fongmi.android.tv.bean.Parse jsonParser=VodConfig.get().getParses().get(1);
+        Map<String,String> sourceHeaders=new LinkedHashMap<>();sourceHeaders.put("Cookie","private-source");sourceHeaders.put("Authorization","private-auth");sourceHeaders.put("User-Agent","Fixture");
+        final int[] hits={0};
+        LumiRemoteParser.Fetcher fake=(target,headers,ms)->{
+            hits[0]++;expect(target.toString().equals("https://parser.invalid/jx?url=https://video.invalid/p")&&ms>0&&ms<=15000,"official JSON URL composition with bounded strict fetch interface");
+            expect(!headers.containsKey("Cookie")&&!headers.containsKey("Authorization")&&headers.get("User-Agent").equals("Fixture"),"source credentials never sent to parser");
+            JsonObject rr=new JsonObject();JsonObject nested=new JsonObject();nested.addProperty("url","https://media.invalid/parsed.mp4");rr.add("data",nested);rr.addProperty("Cookie","explicit-media");return rr;
+        };
+        LumiRemoteParser.Resolved json=LumiRemoteParser.json(jsonParser,"https://video.invalid/p",sourceHeaders,15000,fake);
+        expect(json.url.equals("https://media.invalid/parsed.mp4")&&json.headers.get("Cookie").equals("explicit-media"),"type1 nested data URL and explicit media header");
+        LumiRemoteParser.Resolved raced=LumiRemoteParser.superJson(Arrays.asList(VodConfig.get().getParses().get(0),jsonParser),"https://video.invalid/p",sourceHeaders,fake);
+        expect(raced.url.equals(json.url)&&hits[0]==2,"type4 only evaluates official JSON candidate; no WebView");
+        try{LumiRemoteParser.json(new com.fongmi.android.tv.bean.Parse(1,"insecure","http://parser.invalid/?url="),"https://video.invalid/p",sourceHeaders,15000,fake);throw new AssertionError("plaintext parser");}
+        catch(IOException bad){expect("parser_https_required".equals(LumiSources.pluginError(bad))&&hits[0]==2,"insecure parser fails before fetch");}
+        try{LumiRemoteParser.json(jsonParser,"http://127.0.0.1/private",sourceHeaders,15000,fake);throw new AssertionError("local URL leak");}
+        catch(IOException bad){expect("parser_unavailable".equals(LumiSources.pluginError(bad))&&hits[0]==2,"local source address never sent to public parser");}
+        JsonObject loop=new JsonObject();loop.addProperty("url","http://127.0.0.1:9978/proxy?private=1");
+        try{LumiRemoteParser.jsonResult(loop,sourceHeaders);throw new AssertionError("external loopback grant");}
+        catch(IOException bad){expect("parser_response_schema".equals(LumiSources.pluginError(bad)),"external JSON cannot mint loopback proxy permission");}
+        JsonObject protectedResult=new JsonObject(),nestedDrm=new JsonObject();nestedDrm.addProperty("url","https://media.invalid/v.mp4");nestedDrm.add("drm",new JsonObject());protectedResult.add("data",nestedDrm);
+        try{LumiRemoteParser.jsonResult(protectedResult,sourceHeaders);throw new AssertionError("DRM accepted");}
+        catch(IOException bad){expect("drm_required".equals(LumiSources.pluginError(bad)),"nested DRM is not treated as playable direct media");}
+        try{LumiRemoteParser.checkedJson(String.join("",Collections.nCopies(40,"["))+String.join("",Collections.nCopies(40,"]")));throw new AssertionError("unbounded nesting");}
+        catch(IOException bad){expect("parser_response_schema".equals(LumiSources.pluginError(bad)),"parser nested JSON bounded before parse");}
+        params.clear();
+        boolean localStarted=LumiSources.beginLocalPlayback();
+        expect(localStarted&&LumiSources.localPlayback()&&LumiTrust.prefs().getBoolean("localPlaybackActive",false),"explicit local official playback enters persistent remote exclusion");
+        expect(request(Method.GET,path+"status","").get("localPlaybackActive").getAsBoolean(),"paired status explains local interaction without losing pairing");
+        params.put("play","fixture");JsonObject localBlocked=request(Method.GET,site,"");
+        expect(status==409&&"local_playback_active".equals(localBlocked.get("error").getAsString()),"remote bridge plugin paused during local official workflow");
+        request(Method.GET,path+"config","");expect(status==409,"remote configuration blocked while local official UI is active");
+        expect(!LumiSources.beginLocalPlayback(),"duplicate official local session rejected");
+        LumiSources.endLocalPlayback();
+        expect(!LumiTrust.prefs().getBoolean("localPlaybackActive",false),"local return clears only local-session flag");
+        expect(request(Method.GET,site,"").has("url")&&status==200,"remote workflow restored after local UI returns");
+        params.clear();
         // Official prepared detail, versus the raw legacy playlist: exact opaque round trip.
         params.clear();params.put("ids","fixture");JsonObject detail=request(Method.GET,site,"");
         JsonObject suppliedVod=detail.getAsJsonArray("list").get(0).getAsJsonObject();
