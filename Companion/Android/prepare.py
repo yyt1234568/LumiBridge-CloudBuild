@@ -43,6 +43,8 @@ def prepare(root, check=False):
     if 'android:label="@string/app_name"' in m:
         m=edit_once(m,'android:label="@string/app_name"','android:label="LumiBridge"')
     elif not re.search(r'<application\b[^>]*android:label="LumiBridge"',m,re.S):raise ValueError("无法确认现有应用名称")
+    # Keep the app label when a library such as materialdesigncolors declares its own.
+    m = edit_once(m, 'tools:replace="android:allowBackup"', 'tools:replace="android:allowBackup,android:label"')
     block=f'''        <!-- LumiBridge 0.5 · runtime LAN pairing; no exported service. -->
         <activity android:name="{PACKAGE}.LumiBridgeActivity" android:exported="true" android:label="LumiBridge">
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /><category android:name="android.intent.category.LEANBACK_LAUNCHER" /></intent-filter>
