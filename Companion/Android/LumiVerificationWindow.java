@@ -94,6 +94,7 @@ final class LumiVerificationWindow {
     // Kept in a separately loaded class so API 24–28 never references WindowInspector.
     private static final class Api29 {
         static void capture(Set<View> out){
+            if(Build.VERSION.SDK_INT<Build.VERSION_CODES.Q)return;
             try{out.addAll(android.view.inspector.WindowInspector.getGlobalWindowViews());}catch(RuntimeException ignored){}
         }
         private static boolean dialog(View root){
@@ -107,6 +108,7 @@ final class LumiVerificationWindow {
                     &&(p.flags&WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)==0;
         }
         static View find(View own,Set<View> baseline,Set<View> prompted){
+            if(Build.VERSION.SDK_INT<Build.VERSION_CODES.Q)return null;
             try{
                 for(View root:android.view.inspector.WindowInspector.getGlobalWindowViews()){
                     if(root==own||baseline.contains(root)||prompted.contains(root)||!dialog(root))continue;
