@@ -25,6 +25,8 @@ public final class LumiRemoteParser {
     // If a third-party reflective call ignores interruption, never start another player or switch
     // configuration underneath it. The flag is cleared only by the actual returning worker.
     private static final AtomicBoolean pluginPending=new AtomicBoolean();
+    private static final java.util.concurrent.atomic.AtomicReference<Thread> ACTIVE=new java.util.concurrent.atomic.AtomicReference<>();
+    static void cancelPending(){Thread thread=ACTIVE.get();if(thread!=null&&thread!=Thread.currentThread())thread.interrupt();}
     static boolean pending(){return pluginPending.get();}
     static final class Choice {
         final String id;final Parse parser;
@@ -248,7 +250,7 @@ public final class LumiRemoteParser {
         CompletionService<Resolved> completion=new ExecutorCompletionService<>(pool);List<Future<Resolved>> futures=new ArrayList<>();
         long end=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(LIMIT_MS);
         try{
-            for(Parse p:bounded)futures.add(completion.submit(()->json(p,web,source,Math.max(0,TimeUnit.NANOSECONDS.toMillis(end-System.nanoTime())),fetch)));
+            for(Parse p:bounded)futures.add(completion.submit(LumiUiBoundary.carry(()->json(p,web,source,Math.max(0,TimeUnit.NANOSECONDS.toMillis(end-System.nanoTime())),fetch))));
             Exception last=null;
             for(int i=0;i<futures.size();i++){
                 long left=end-System.nanoTime();if(left<=0)throw failure("parser_timeout","parser_fetch");
@@ -297,10 +299,10 @@ public final class LumiRemoteParser {
                 Map<String,String> safe=headerMap(source,false);safe.putAll(headerMap(value.getHeader(),true));
                 answer.complete(new Resolved(value.getUrl().v(),safe,LumiMediaContract.comments(value,"parser")));
             }catch(Throwable failure){answer.completeExceptionally(LumiPlayerEvidence.mark(failure,"parser_plugin","parser_failed"));}
-            finally{pluginPending.set(false);}
+            finally{ACTIVE.compareAndSet(Thread.currentThread(),null);pluginPending.set(false);}
         }),"lumi-parser");
-        worker.setDaemon(true);
-        try{worker.start();}catch(RuntimeException | Error failure){pluginPending.set(false);throw failure;}
+        worker.setDaemon(true);ACTIVE.set(worker);
+        try{worker.start();}catch(RuntimeException | Error failure){ACTIVE.compareAndSet(worker,null);pluginPending.set(false);throw failure;}
         try{return answer.get(LIMIT_MS,TimeUnit.MILLISECONDS);}
         catch(TimeoutException timeout){worker.interrupt();throw failure("parser_timeout","parser_plugin");}
         catch(InterruptedException interrupted){worker.interrupt();throw interrupted;}

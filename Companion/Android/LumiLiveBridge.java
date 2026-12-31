@@ -26,6 +26,8 @@ public final class LumiLiveBridge {
     static final int MAX_TEXT=2*1024*1024,MAX_CHANNELS=10000,MAX_LINES=128;
     private static final long TTL=300000,LOAD_MS=30000;
     private static final AtomicBoolean PENDING=new AtomicBoolean();
+    private static final java.util.concurrent.atomic.AtomicReference<Thread> ACTIVE=new java.util.concurrent.atomic.AtomicReference<>();
+    static void cancelPending(){Thread thread=ACTIVE.get();if(thread!=null&&thread!=Thread.currentThread())thread.interrupt();}
     private static final Map<String,Snapshot> CACHE=new LinkedHashMap<>();
     static boolean pending(){return PENDING.get();}
     static synchronized void clear(){CACHE.clear();}
@@ -213,11 +215,11 @@ public final class LumiLiveBridge {
         return row;
     }
     private static final class Snapshot{
-        final String source,id,owner;final long expires;
+        final String source,id,owner;final long expires,epoch;
         final Map<String,Channel> channels=new LinkedHashMap<>();
         final JsonObject manifest=new JsonObject();
-        Snapshot(String source,String id,String owner,String stableLive,Live copy)throws IOException{
-            this.source=source;this.id=id;this.owner=owner;expires=SystemClock.elapsedRealtime()+TTL;
+        Snapshot(String source,String id,String owner,String stableLive,Live copy,long epoch)throws IOException{
+            this.epoch=epoch;this.source=source;this.id=id;this.owner=owner;expires=SystemClock.elapsedRealtime()+TTL;
             byte[] nonce=new byte[16];LumiTrust.RNG.nextBytes(nonce);String salt=LumiTrust.enc(nonce);
             manifest.addProperty("sourceId",source);manifest.addProperty("bridgeLiveId",id);manifest.addProperty("name",copy.getName());
             if(!stableLive.isEmpty())manifest.addProperty("bridgeStableLiveId",stableLive);
@@ -265,20 +267,22 @@ public final class LumiLiveBridge {
         }
     }
     private static String cacheKey(String owner,String source,String id){return owner+" "+source+" "+id;}
-    private static synchronized void remember(Snapshot snap){
+    private static synchronized void remember(Snapshot snap)throws IOException{
+        LumiRequestLifecycle.require(snap.epoch);
         CACHE.values().removeIf(item->item.expires<=SystemClock.elapsedRealtime());
         if(CACHE.size()>=8)CACHE.remove(CACHE.keySet().iterator().next());
         CACHE.put(cacheKey(snap.owner,snap.source,snap.id),snap);
     }
     private static synchronized Snapshot previous(String owner,String source,String id)throws IOException{
         CACHE.values().removeIf(item->item.expires<=SystemClock.elapsedRealtime());
-        Snapshot snap=CACHE.get(cacheKey(owner,source,id));if(snap==null)throw error("live_snapshot_expired");return snap;
+        Snapshot snap=CACHE.get(cacheKey(owner,source,id));if(snap==null||!LumiRequestLifecycle.valid(snap.epoch))throw error("live_snapshot_expired");return snap;
     }
     static synchronized void forgetSource(String owner,String source){CACHE.values().removeIf(s->s.owner.equals(owner)&&s.source.equals(source));}
     private interface LiveGuard{Live declared()throws IOException;}
     static JsonObject list(String source,String id,String token)throws Exception{return listScoped(source,id,token,()->declared(source,id),LiveConfig.get().getLives());}
     static JsonObject listIndependent(LumiIndependentLive.Session session,String id,String token)throws Exception{return listScoped(session.id,id,token,()->session.declared(id),session.lives);}
     private static JsonObject listScoped(String source,String id,String token,LiveGuard guard,List<Live> declarations)throws Exception{
+        final long epoch=LumiSources.operationEpoch();LumiRequestLifecycle.require(epoch);
         Live live=guard.declared();if(!loadedCsp(live))throw error("live_plugin_unavailable");
         String persistent=uniqueStableLive(source,live,declarations);
         String owner=LumiTrust.enc(LumiTrust.hash(token));
@@ -294,9 +298,9 @@ public final class LumiLiveBridge {
             copy.getGroups().clear();copy.setPass(false);
             String text=BaseLoader.get().lumiLoadedLiveSpider(copy.getName(),copy.getApi(),copy.getExt(),copy.getJar()).liveContent(copy.getUrl());
             checkText(text);LiveParser.lumiBoundedText(copy,text);
-            return new Snapshot(source,id,owner,persistent,copy);
+            LumiRequestLifecycle.require(epoch);return new Snapshot(source,id,owner,persistent,copy,epoch);
         },LOAD_MS,"lumi-live");
-        guard.declared();if(!LumiTrust.auth(token)||LumiBridgePause.paused())throw error("live_scope_changed");
+        LumiRequestLifecycle.require(epoch);guard.declared();if(!LumiTrust.auth(token)||LumiBridgePause.paused())throw error("live_scope_changed");
         remember(snap);return new JsonParser().parse(snap.manifest.toString()).getAsJsonObject();
     }
     static int line(String value,int max)throws IOException{
@@ -306,13 +310,21 @@ public final class LumiLiveBridge {
     static <T> T boundedWork(Callable<T> callable,long limit,String label)throws Exception{
         if(!PENDING.compareAndSet(false,true))throw error("busy");
         CompletableFuture<T> answer=new CompletableFuture<>();
+        final Long issued=LumiSources.requestEpoch();
         Thread worker=new Thread(LumiUiBoundary.carry((Runnable)()->{
-            try{answer.complete(callable.call());}
+            try{
+                // Keep cancellation inside this try/finally: a dropped Runnable
+                // would leave PENDING set and its caller without a result.
+                if(issued!=null)LumiRequestLifecycle.require(issued);
+                T value=callable.call();
+                if(issued!=null)LumiRequestLifecycle.require(issued);
+                answer.complete(value);
+            }
             catch(Throwable failed){answer.completeExceptionally(failed);}
-            finally{PENDING.set(false);}
+            finally{ACTIVE.compareAndSet(Thread.currentThread(),null);PENDING.set(false);}
         }),label);
-        worker.setDaemon(true);
-        try{worker.start();}catch(RuntimeException|Error failed){PENDING.set(false);throw failed;}
+        worker.setDaemon(true);ACTIVE.set(worker);
+        try{worker.start();}catch(RuntimeException|Error failed){ACTIVE.compareAndSet(worker,null);PENDING.set(false);throw failed;}
         try{return answer.get(limit,TimeUnit.MILLISECONDS);}
         catch(TimeoutException failed){worker.interrupt();throw error("live_load_timeout");}
         catch(InterruptedException failed){worker.interrupt();throw failed;}
@@ -376,17 +388,18 @@ public final class LumiLiveBridge {
     /** An issued local media URL is tied to the exact live declaration and paired owner,
      * not the upstream process-global recent loader. No raw token is stored. */
     public static final class ProxyBinding {
-        final String owner,source,id;final long revision,expires;final boolean independent;volatile boolean revoked;
+        final String owner,source,id;final long revision,expires,epoch;final boolean independent;volatile boolean revoked;
         boolean matches(String owner,String source,String id){return this.owner.equals(owner)&&this.source.equals(source)&&this.id.equals(id);}
-        ProxyBinding(String owner,String source,String id,boolean independent){this.owner=owner;this.source=source;this.id=id;this.independent=independent;revision=VodConfig.getDiscoveryRevision();expires=SystemClock.elapsedRealtime()+600000;}
-        boolean same(ProxyBinding other){return other!=null&&owner.equals(other.owner)&&source.equals(other.source)&&id.equals(other.id)&&independent==other.independent&&revision==other.revision;}
+        ProxyBinding(String owner,String source,String id,boolean independent){this.owner=owner;this.source=source;this.id=id;this.independent=independent;epoch=LumiSources.operationEpoch();revision=VodConfig.getDiscoveryRevision();expires=SystemClock.elapsedRealtime()+600000;}
+        boolean same(ProxyBinding other){return other!=null&&owner.equals(other.owner)&&source.equals(other.source)&&id.equals(other.id)&&independent==other.independent&&revision==other.revision&&epoch==other.epoch;}
         public Object[] proxy(Map<String,String> params)throws Exception{
             if(!LumiSources.SOURCE.readLock().tryLock(1,TimeUnit.SECONDS))throw error("busy");
             try(LumiUiBoundary.Scope ui=LumiUiBoundary.remote()){
-                if(revoked||revision!=VodConfig.getDiscoveryRevision()||expires<=SystemClock.elapsedRealtime()||!LumiBridgeService.active||LumiBridgePause.paused()||LumiSources.localPlayback()
+                if(revoked||!LumiRequestLifecycle.valid(epoch)||revision!=VodConfig.getDiscoveryRevision()||expires<=SystemClock.elapsedRealtime()||!LumiBridgeService.active||LumiBridgePause.paused()||LumiSources.localPlayback()
                         ||!"granted".equals(LumiTrust.localGrant(owner)))throw error("live_scope_changed");
                 Live live=independent?LumiIndependentLive.require(owner,source).declared(id):declared(source,id);if(!loadedCsp(live))throw error("live_plugin_unavailable");
                 Object[] response=BaseLoader.get().lumiLiveProxyFor(live.getName(),live.getApi(),live.getExt(),live.getJar(),params);
+                LumiRequestLifecycle.require(epoch);if(revoked)throw error("live_scope_changed");
                 if(ui.probe().requested())throw LumiUiBoundary.interactiveFailure();
                 return response;
             }finally{LumiSources.SOURCE.readLock().unlock();}
@@ -406,6 +419,7 @@ public final class LumiLiveBridge {
         return playScoped(null,session.id,id,token,params,()->session.declared(id));
     }
     private static JsonObject playScoped(VodConfig config,String source,String id,String token,Map<String,String> params,LiveGuard guard)throws Exception{
+        final long epoch=LumiSources.operationEpoch();LumiRequestLifecycle.require(epoch);
         Live live=guard.declared();
         Snapshot snap=previous(LumiTrust.enc(LumiTrust.hash(token)),source,id);
         String channel=params.get("channel");Channel original=channel==null?null:snap.channels.get(channel);
@@ -427,7 +441,7 @@ public final class LumiLiveBridge {
         }
         LumiRemoteParser.Choice parser=config==null?null:LumiRemoteParser.choice(config,source,params.get("parserId"));
         // Actual remote selected live line through upstream Source.fetch under the same global PLAY lock.
-        Result result=boundedPlay(chosen);LumiMediaContract.requireUnprotected(result);
+        Result result=boundedPlay(chosen);LumiRequestLifecycle.require(epoch);LumiMediaContract.requireUnprotected(result);
         Site descriptor=new Site();descriptor.setApi(live.getApi());descriptor.setJar(live.getJar());
         LumiRemoteParser.Resolved resolved=parser==null?null:LumiRemoteParser.resolve(parser,config,descriptor,result);
         boolean needs=resolved==null&&LumiRemoteParser.requiresParse(result);
@@ -441,6 +455,6 @@ public final class LumiLiveBridge {
         item.addProperty("sourceId",source);item.addProperty("bridgeChannelId",channel);item.addProperty("line",index);
         if(replay){item.addProperty("catchupStart",start);item.addProperty("catchupEnd",end);}
         LumiMediaContract.mediaFields(result,item);
-        guard.declared();return item;
+        LumiRequestLifecycle.require(epoch);guard.declared();return item;
     }
 }

@@ -1123,5 +1123,120 @@ public final class BridgeContract{
         }
         System.out.println("PASS: "+tests+" focused live28 JVM assertions.");
     }
-    public static void main(String[] a)throws Exception{if(a.length>0&&"live28".equals(a[0]))new BridgeContract().focusedLive28();else{new BridgeContract().run();new BridgeContract().focusedLive28();}}
+    private void queuedIndependentFetch29(KeyPair key,String token,String path)throws Exception{
+        String url="https://fixture.invalid/queued-independent-r11";
+        String declaration="{\"lives\":[{\"name\":\"Synthetic queued live\",\"api\":\"csp_Fixture\",\"url\":\"https://fixture.invalid/live-input\",\"jar\":\"fixture.jar\"}]}";
+        okhttp3.OkHttpClient.fixtures.put(url,declaration);
+        String oldHash=com.fongmi.android.tv.api.loader.BaseLoader.hash;
+        com.fongmi.android.tv.api.loader.BaseLoader.hash=String.join("",Collections.nCopies(64,"a"));
+        int before=okhttp3.OkHttpClient.calls;
+        final java.util.concurrent.CountDownLatch entered=new java.util.concurrent.CountDownLatch(1),release=new java.util.concurrent.CountDownLatch(1);
+        okhttp3.OkHttpClient.builderEntered=entered;okhttp3.OkHttpClient.builderRelease=release;
+        final BridgeContract waiting=new BridgeContract();
+        final JsonObject signed=signedLive28(key,token,nonce(token),url);
+        java.util.concurrent.atomic.AtomicReference<JsonObject> answer=new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<Throwable> failed=new java.util.concurrent.atomic.AtomicReference<>();
+        Thread task=new Thread(()->{
+            try{answer.set(waiting.request(Method.POST,path+"switchLive",signed.toString()));}catch(Throwable e){failed.set(e);}
+        },"fixture-config-awaiting-transport");
+        try{
+            task.start();
+            expect(entered.await(4,java.util.concurrent.TimeUnit.SECONDS)&&okhttp3.OkHttpClient.calls==before,
+                "real signed independent source request reaches controlled transport-construction barrier before HTTP");
+            expect(LumiRecoveryState.writePause(false),"explicit durable pause while independent config worker queued");
+            LumiBridgeService.active=false;LumiRequestLifecycle.invalidate();release.countDown();task.join(5000);
+            long stop=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(4);
+            while(LumiLiveBridge.pending()&&System.nanoTime()<stop)Thread.sleep(5);
+            expect(!task.isAlive()&&failed.get()==null&&waiting.status==409&&"plugin_paused".equals(answer.get().get("error").getAsString()),
+                "actual signed request cancelled while waiting for config transport");
+            expect(!LumiLiveBridge.pending()&&okhttp3.OkHttpClient.calls==before,"paused independent worker executes zero HTTP fetches, releases pending gate");
+            expect(LumiTrust.auth(token),"paused config operation preserves pairing");
+            // JVM-only model of a manually confirmed new, paused process.
+            expect(LumiBridgePause.resumeLocal(),"fixture models fresh process resume");
+            LumiBridgeService.active=true;
+            okhttp3.OkHttpClient.builderEntered=null;okhttp3.OkHttpClient.builderRelease=null;
+            JsonObject fresh=request(Method.POST,path+"switchLive",signedLive28(key,token,nonce(token),url).toString());
+            expect(status==200&&okhttp3.OkHttpClient.calls==before+1&&"pending".equals(fresh.get("state").getAsString()),
+                "new signed request after manual resume executes exactly one fixture HTTP fetch");
+            request(Method.POST,path+"cancelLive",signedLiveAction28(key,token,nonce(token),"cancel",fresh).toString());
+        }finally{
+            release.countDown();task.join(5000);okhttp3.OkHttpClient.builderEntered=null;okhttp3.OkHttpClient.builderRelease=null;
+            okhttp3.OkHttpClient.fixtures.remove(url);com.fongmi.android.tv.api.loader.BaseLoader.hash=oldHash;
+            LumiRecoveryState.clear();
+        }
+    }
+    private void focusedControl29()throws Exception{
+        expect(LumiControlProtocol.caller(123,900,123,901),"same UID distinct process Binder accepted");
+        expect(!LumiControlProtocol.caller(124,900,123,901)&&!LumiControlProtocol.caller(123,901,123,901)&&!LumiControlProtocol.caller(123,0,123,901),"foreign UID, same engine process, unknown PID rejected");
+        expect(LumiRecoveryState.isAuxiliaryName("com.fixture:control","com.fixture")&&LumiRecoveryState.isAuxiliaryName("com.fixture:recovery","com.fixture")
+            &&!LumiRecoveryState.isAuxiliaryName("com.fixture","com.fixture")&&!LumiRecoveryState.isAuxiliaryName("com.fixture:control-fake","com.fixture"),"exact independent process identity only");
+        expect(LumiControlProtocol.accepts("snapshot",new JsonObject())&&!LumiControlProtocol.accepts("kill",new JsonObject())
+            &&!LumiControlProtocol.accepts("resume",new JsonParser().parse("{\"pid\":1}").getAsJsonObject()),"no arbitrary local executable or PID command");
+        expect(LumiControlProtocol.address("https://fixture.invalid/x")!=null&&LumiControlProtocol.address("file:///tmp/x")==null&&LumiControlProtocol.address("https://user@fixture.invalid/x")==null,"legacy source registration URL boundary");
+        expect(LumiControlProtocol.resumeAllowed(true,true,false,false)&&!LumiControlProtocol.resumeAllowed(false,true,false,false)
+            &&!LumiControlProtocol.resumeAllowed(true,true,true,false)&&!LumiControlProtocol.resumeAllowed(true,true,false,true),"resume needs new paused engine, no ongoing worker or listener");
+        expect(LumiControlProtocol.lateResult(true,true,true,"plugin_paused").equals("plugin_paused")&&LumiControlProtocol.lateResult(false,true,false,"plugin_paused").isEmpty(),"late plugin result distinct from control/identity");
+        LumiBridgeService.active=true;KeyPair key=keyPair();String token=grantFor28(key,"control29 fixture");
+        String path="/lumi/"+token+"/",source=LumiTrust.enc(LumiTrust.hash(VodConfig.getUrl())),site=path+LumiSources.siteRoute(source,"fixture");
+        try{
+            params.put("play","fixture-ok");params.put("flag","fixture");
+            JsonObject success=request(Method.GET,site,"");expect(status==200&&success.has("url"),"ordinary fixture plugin route succeeds before pause");
+            rawQuery="file=safe";expect(LumiSources.upstreamAllowed(session(Method.GET,""),"/proxy"),"actual prior media grant");
+            Response data=NanoHTTPD.newFixedLengthResponse(Response.Status.OK,"text/plain","fixture bytes");
+            LumiSources.guardProxy(data);InputStream guarded=data.getData();
+            expect(guarded.read()>=0,"authorized stream readable before pause");LumiSources.clearProxyContext();
+            final Map<String,?> prefs=new HashMap<>(LumiTrust.prefs().getAll());
+            final long epoch=LumiRequestLifecycle.generation();
+            BridgeContract running=new BridgeContract();running.params.put("play","fixture-stuck29");running.params.put("flag","fixture");
+            java.util.concurrent.atomic.AtomicReference<JsonObject> result=new java.util.concurrent.atomic.AtomicReference<>();
+            java.util.concurrent.atomic.AtomicReference<Throwable> failed=new java.util.concurrent.atomic.AtomicReference<>();
+            com.fongmi.android.tv.api.SiteApi.entered29=new java.util.concurrent.CountDownLatch(1);
+            com.fongmi.android.tv.api.SiteApi.release29=new java.util.concurrent.CountDownLatch(1);
+            final BridgeContract firstRunning=running;
+            Thread task=new Thread(()->{try{result.set(firstRunning.request(Method.GET,site,""));}catch(Throwable error){failed.set(error);}},"fixture-inflight");
+            task.start();expect(com.fongmi.android.tv.api.SiteApi.entered29.await(3,java.util.concurrent.TimeUnit.SECONDS),"actual in-flight provider callback entered");
+            // Simulate explicit local confirmation from another process: shared marker first.
+            expect(LumiRecoveryState.writePause(false)&&LumiBridgePause.paused(),"durable pause visible to existing worker before termination");
+            LumiBridgeService.active=false;LumiRequestLifecycle.invalidate();
+            try{guarded.read();throw new AssertionError("prior streaming grant continued");}catch(IOException cancelled){expect(cancelled.getMessage().equals("plugin_paused"),"in-flight granted stream refuses further bytes");}finally{data.close();}
+            com.fongmi.android.tv.api.SiteApi.release29.countDown();task.join(5000);
+            expect(!task.isAlive()&&failed.get()==null&&running.status==409&&"plugin_paused".equals(result.get().get("error").getAsString()),"provider ignores interrupt and returns success: paused request still never emits success");
+            expect(!LumiRequestLifecycle.valid(epoch)&&LumiTrust.auth(token)&&new HashMap<>(LumiTrust.prefs().getAll()).equals(prefs),"generation invalidated, pairing and persisted source settings unchanged");
+            expect(!LumiSources.upstreamAllowed(session(Method.GET,""),"/proxy"),"old media grant denied while paused");
+            // Pure JVM fixture cannot start another Android process. Explicitly reset
+            // marker here to model the newly born paused engine after user confirmation.
+            expect(LumiBridgePause.resumeLocal(),"fixture simulates explicit fresh process resume");LumiBridgeService.active=true;
+            expect(!LumiRequestLifecycle.valid(epoch)&&!LumiSources.upstreamAllowed(session(Method.GET,""),"/proxy"),"old media grant not restored by restart");
+            params.put("play","fixture-ordinary-io29");JsonObject io=request(Method.GET,site,"");
+            expect(status==500&&!"plugin_paused".equals(io.get("error").getAsString())&&!"verification_required".equals(io.get("error").getAsString()),"ordinary transport failure never invented as verification");
+            // Start another deliberately uninterruptible callback, but normal stop/start
+            // without a paused marker: its generation must still be rejected.
+            running=new BridgeContract();running.params.put("play","fixture-stuck29");running.params.put("flag","fixture");
+            final BridgeContract stale=running;final java.util.concurrent.atomic.AtomicReference<JsonObject> old=new java.util.concurrent.atomic.AtomicReference<>();
+            com.fongmi.android.tv.api.SiteApi.entered29=new java.util.concurrent.CountDownLatch(1);com.fongmi.android.tv.api.SiteApi.release29=new java.util.concurrent.CountDownLatch(1);
+            Thread beforeRestart=new Thread(()->{try{old.set(stale.request(Method.GET,site,""));}catch(Throwable error){failed.set(error);}});
+            beforeRestart.start();expect(com.fongmi.android.tv.api.SiteApi.entered29.await(3,java.util.concurrent.TimeUnit.SECONDS),"second in-flight request before ordinary restart");
+            LumiBridgeService.active=false;LumiRequestLifecycle.invalidate();LumiBridgeService.active=true;
+            com.fongmi.android.tv.api.SiteApi.release29.countDown();beforeRestart.join(5000);
+            expect(!beforeRestart.isAlive()&&failed.get()==null&&stale.status==503&&"not_available".equals(old.get().get("error").getAsString()),"same-process listener restart cannot revalidate former request");
+            // A real Handler queue is represented by the test stub only. The
+            // production carry/post/remove scheduler and generation are executed.
+            android.os.Handler handler=new android.os.Handler();int[] ran={0};
+            java.lang.reflect.Field field=LumiSources.class.getDeclaredField("STOP_SENSITIVE");field.setAccessible(true);
+            @SuppressWarnings("unchecked") ThreadLocal<Long> context=(ThreadLocal<Long>)field.get(null);
+            context.set(LumiRequestLifecycle.generation());
+            try(LumiUiBoundary.Scope scope=LumiUiBoundary.remote()){LumiUiBoundary.post(handler,()->ran[0]+=10,0);}finally{context.remove();}
+            LumiUiBoundary.post(handler,()->ran[0]++,0);LumiRequestLifecycle.invalidate();handler.drain();
+            expect(ran[0]==1,"cancel only queued remote callbacks; preserve unrelated/native callback");
+            queuedIndependentFetch29(key,token,path);
+        }finally{
+            params.clear();LumiSources.clearProxyContext();LumiRecoveryState.clear();LumiTrust.revoke(null);LumiBridgeService.active=false;
+        }
+        System.out.println("PASS: "+tests+" focused control29 JVM assertions.");
+    }
+    public static void main(String[] a)throws Exception{
+        if(a.length>0&&"live28".equals(a[0]))new BridgeContract().focusedLive28();
+        else if(a.length>0&&"control29".equals(a[0]))new BridgeContract().focusedControl29();
+        else{new BridgeContract().run();new BridgeContract().focusedLive28();new BridgeContract().focusedControl29();}
+    }
 }

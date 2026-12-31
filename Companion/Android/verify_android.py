@@ -13,7 +13,7 @@ def write(base,key,code):
     p=base/(key.replace(".","/")+".java");p.parent.mkdir(parents=True,exist_ok=True);p.write_text("package "+key.rsplit(".",1)[0]+";\n"+code);return str(p)
 def jar_arg(a,var,defaults):return first([a,os.environ.get(var)]+list(defaults),var)
 def main():
-    ap=argparse.ArgumentParser();ap.add_argument("--gson");ap.add_argument("--nano");ap.add_argument("--android");ap.add_argument("--jdk");ap.add_argument("--focused-live28",action="store_true");a=ap.parse_args()
+    ap=argparse.ArgumentParser();ap.add_argument("--gson");ap.add_argument("--nano");ap.add_argument("--android");ap.add_argument("--jdk");ap.add_argument("--focused-live28",action="store_true");ap.add_argument("--focused-control29",action="store_true");a=ap.parse_args()
     home=Path.home();sdk=Path(os.getenv("ANDROID_HOME",os.getenv("ANDROID_SDK_ROOT",str(home/"Library/Android/sdk"))))
     candidates=[a.jdk,os.getenv("JAVA_HOME"),"/Library/Java/JavaVirtualMachines/jdk-17.jdk/Contents/Home"]
     if shutil.which("javac"):candidates.append(str(Path(shutil.which("javac")).resolve().parent.parent))
@@ -173,6 +173,7 @@ public static boolean lastQuick;
 public static volatile String lastPlayFlag,lastPlayId;
 public static volatile int lastPlayCount;
 public static volatile boolean playInProgress;public static volatile Integer lastQuality;
+public static volatile java.util.concurrent.CountDownLatch entered29,release29;
 public static Result lumiPlayerContent(String k,String f,String p,Integer quality)throws Exception{lastQuality=quality;Result value=playerContent(k,f,p);value.flag=f;com.fongmi.android.tv.server.process.LumiMediaContract.chooseQuality(value,quality);if(p.equals("fixture-drm"))value.drm=new Drm();if(p.equals("fixture-jx"))value.jx=1;if(p.equals("fixture-parse"))value.parse=true;if(p.equals("fixture-play-prefix"))value.playUrl="https://prefix.invalid/";if(p.equals("fixture-named-parser")){value.parse=true;value.playUrl="parse:JSON解析";}if(p.equals("fixture-unknown-parser")){value.parse=true;value.playUrl="json:https://private.invalid/token?url=";}return value;}
 public static final String DETAIL_FLAG="fixture+%&=汉";
 public static final String DETAIL_ID="  http://127.0.0.1:9978/proxy?file=a+b%25&v=#x$汉  ";
@@ -190,6 +191,8 @@ if(p.equals("fixture-async-interface")){
 }
 if(p.equals("fixture-revision"))com.fongmi.android.tv.api.config.VodConfig.revision++;
 if(p.equals("fixture-slow")){playInProgress=true;try{Thread.sleep(1500);}finally{playInProgress=false;}}
+if(p.equals("fixture-stuck29")){entered29.countDown();for(;;)try{release29.await();break;}catch(InterruptedException ignored){}}
+if(p.equals("fixture-ordinary-io29"))throw new IOException("ordinary synthetic transport failure");
 return new Result("{}");}
 public static Result homeContent(Site s){return new Result("{}");}
 public static Result categoryContent(String k,String t,String p,boolean f,HashMap<String,String> x){if(x==null)throw new AssertionError();if(t.equals("plugin-tls"))throw new IllegalStateException("private https://opaque.invalid/secret?token=fixture",new javax.net.ssl.SSLHandshakeException("secret cookie"));if(t.equals("plugin-failure"))throw new IllegalStateException("private address",new NoClassDefFoundError("fixture"));return new Result("{\"filters\":"+x.size()+"}");}
@@ -212,7 +215,7 @@ public static Result searchContent(Site s,String term,boolean quick,String page)
         stubs["okhttp3.Call"]='public interface Call {Response execute() throws java.io.IOException;}'
         stubs["okhttp3.ConnectionPool"]='public class ConnectionPool {public void evictAll(){}}'
         stubs["okhttp3.Dispatcher"]='public class Dispatcher {public java.util.concurrent.ExecutorService executorService(){return java.util.concurrent.Executors.newSingleThreadExecutor();}}'
-        stubs["okhttp3.OkHttpClient"]='public class OkHttpClient {public static class Builder{public Builder followRedirects(boolean b){return this;}public Builder followSslRedirects(boolean b){return this;}public Builder authenticator(Authenticator a){return this;}public Builder proxyAuthenticator(Authenticator a){return this;}public Builder cookieJar(CookieJar c){return this;}public Builder connectTimeout(long t,java.util.concurrent.TimeUnit u){return this;}public Builder readTimeout(long t,java.util.concurrent.TimeUnit u){return this;}public Builder callTimeout(long t,java.util.concurrent.TimeUnit u){return this;}public Builder retryOnConnectionFailure(boolean b){return this;}public OkHttpClient build(){return new OkHttpClient();}}public static final java.util.Map<String,String> fixtures=new java.util.HashMap<>();public static int calls;public Call newCall(Request r){if(!fixtures.containsKey(r.url))throw new AssertionError("network disabled");calls++;return ()->new Response(fixtures.get(r.url));}public ConnectionPool connectionPool(){return new ConnectionPool();}public Dispatcher dispatcher(){return new Dispatcher();}}'
+        stubs["okhttp3.OkHttpClient"]='public class OkHttpClient {public static class Builder{public Builder followRedirects(boolean b){return this;}public Builder followSslRedirects(boolean b){return this;}public Builder authenticator(Authenticator a){return this;}public Builder proxyAuthenticator(Authenticator a){return this;}public Builder cookieJar(CookieJar c){return this;}public Builder connectTimeout(long t,java.util.concurrent.TimeUnit u){return this;}public Builder readTimeout(long t,java.util.concurrent.TimeUnit u){return this;}public Builder callTimeout(long t,java.util.concurrent.TimeUnit u){return this;}public Builder retryOnConnectionFailure(boolean b){return this;}public OkHttpClient build(){awaitBuildFixture();return new OkHttpClient();}}public static final java.util.Map<String,String> fixtures=new java.util.HashMap<>();public static volatile int calls;public static volatile java.util.concurrent.CountDownLatch builderEntered,builderRelease;static void awaitBuildFixture(){java.util.concurrent.CountDownLatch entered=builderEntered,release=builderRelease;if(entered!=null&&release!=null){entered.countDown();for(;;)try{release.await();break;}catch(InterruptedException ignored){}}}public Call newCall(Request r){if(!fixtures.containsKey(r.url))throw new AssertionError("network disabled");return ()->{calls++;return new Response(fixtures.get(r.url));};}public ConnectionPool connectionPool(){return new ConnectionPool();}public Dispatcher dispatcher(){return new Dispatcher();}}'
         classpath=os.pathsep.join(map(str,[android,gson,nano]));javac=str(jdk/"bin/javac")
         sources=[write(src,k,v) for k,v in stubs.items()]+[str(p) for p in sorted(HERE.glob("Lumi*.java"))]
         subprocess.run([javac,"--release","8","-encoding","UTF-8","-cp",classpath,"-d",str(out)]+sources,check=True)
@@ -222,6 +225,6 @@ public static Result searchContent(Site s,String term,boolean quick,String page)
                "android.os.Build":'public class Build {public static String MODEL="TV fixture";public static class VERSION{public static int SDK_INT=30;}}',"android.os.SystemClock":'public class SystemClock {public static long offset=0;public static long elapsedRealtime(){return offset+java.lang.System.nanoTime()/1000000L;}}'}
         fsrc=[write(fake,k,v) for k,v in fakes.items()];cptest=os.pathsep.join(map(str,[out,gson,nano,android]))
         subprocess.run([javac,"--release","8","-encoding","UTF-8","-d",str(shim),"-cp",cptest]+fsrc+[str(HERE/"BridgeContract.java")],check=True)
-        subprocess.run([str(jdk/"bin/java"),"-cp",str(shim)+os.pathsep+cptest,PROC+"BridgeContract"]+(["live28"] if a.focused_live28 else []),check=True)
+        subprocess.run([str(jdk/"bin/java"),"-cp",str(shim)+os.pathsep+cptest,PROC+"BridgeContract"]+(["control29"] if a.focused_control29 else ["live28"] if a.focused_live28 else []),check=True)
 if __name__=="__main__":main()
 

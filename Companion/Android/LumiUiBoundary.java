@@ -18,6 +18,7 @@ public final class LumiUiBoundary {
     private static final ThreadLocal<Probe> CURRENT=new ThreadLocal<>();
     private static final AtomicLong SESSION=new AtomicLong();
     public static final class Probe {
+        private final Long epoch=LumiSources.requestEpoch();
         private final AtomicBoolean requested=new AtomicBoolean(),lookedUp=new AtomicBoolean();
         public boolean requested(){return requested.get();}
         public boolean lookedUp(){return lookedUp.get();}
@@ -39,6 +40,8 @@ public final class LumiUiBoundary {
     }
     public static Scope remote(){return new Scope(new Probe());}
     public static boolean remoteThread(){return CURRENT.get()!=null;}
+    static Long remoteEpoch(){Probe p=CURRENT.get();return p==null?null:p.epoch;}
+    public static void requireCurrent() throws IOException {Long epoch=remoteEpoch();if(epoch!=null)LumiRequestLifecycle.require(epoch);}
     public static boolean localInteractive(){return LumiSources.localPlayback()&&!LumiBridgePause.paused();}
     public static long generation(){return SESSION.get();}
     static void sessionChanged(){SESSION.incrementAndGet();}
@@ -53,11 +56,12 @@ public final class LumiUiBoundary {
     static IOException interactiveFailure(){return LumiPlayerEvidence.mark(new IOException("Android interactive operation required"),"plugin_call","parser_interactive_required");}
     public static <T> Callable<T> carry(Callable<T> task){
         Probe p=CURRENT.get();if(p==null)return task;
-        return ()->{try(Scope ignored=new Scope(p)){return task.call();}};
+        return ()->{try(Scope ignored=new Scope(p);LumiRequestLifecycle.Registration active=p.epoch==null?null:LumiRequestLifecycle.track(p.epoch)){
+            requireCurrent();T value=task.call();requireCurrent();return value;}};
     }
     public static Runnable carry(Runnable task){
         Probe p=CURRENT.get();if(p==null)return task;
-        return ()->{try(Scope ignored=new Scope(p)){task.run();}};
+        return ()->{try(Scope ignored=new Scope(p);LumiRequestLifecycle.Registration active=p.epoch==null?null:LumiRequestLifecycle.track(p.epoch)){task.run();}};
     }
     // Keep the exact App.post/removeCallbacks cancellation semantics even when a
     // remote diagnostic scope is attached. Nonremote callbacks remain untouched.
@@ -65,7 +69,8 @@ public final class LumiUiBoundary {
     private static final class Posted implements Runnable{
         final Handler handler;final Runnable original;final Probe owner;
         Posted(Handler handler,Runnable original,Probe owner){this.handler=handler;this.original=original;this.owner=owner;}
-        @Override public void run(){untrack(this);try(Scope ignored=new Scope(owner)){original.run();}}
+        @Override public void run(){untrack(this);if(owner.epoch!=null&&!LumiRequestLifecycle.valid(owner.epoch))return;
+            try(Scope ignored=new Scope(owner);LumiRequestLifecycle.Registration active=owner.epoch==null?null:LumiRequestLifecycle.track(owner.epoch)){original.run();}}
     }
     private static synchronized void track(Posted task){PENDING.computeIfAbsent(task.original,k->new ArrayList<>()).add(task);}
     private static synchronized void untrack(Posted task){
@@ -77,6 +82,11 @@ public final class LumiUiBoundary {
         Posted task=new Posted(handler,runnable,p);track(task);
         try{boolean accepted=delay==0?handler.post(task):handler.postDelayed(task,delay);if(!accepted)untrack(task);}
         catch(RuntimeException failed){untrack(task);throw failed;}
+    }
+    static void cancelRemoteQueued(){
+        List<Posted> cancel=new ArrayList<>();
+        synchronized(LumiUiBoundary.class){for(List<Posted> tasks:PENDING.values())cancel.addAll(tasks);PENDING.clear();}
+        for(Posted task:cancel)task.handler.removeCallbacks(task);
     }
     public static void remove(Handler handler,Runnable runnable){
         handler.removeCallbacks(runnable);

@@ -53,7 +53,7 @@ public final class LumiRecoveryState {
     static boolean verification(){return verification(directory());}
     static boolean writePause(boolean verification){return writePause(directory(),verification);}
     static boolean clear(){return clear(directory());}
-    public static boolean isRecoveryProcess(Context context){
+    private static String processName(Context context){
         String name="";
         try{
             if(Build.VERSION.SDK_INT>=28)name=Application.getProcessName();
@@ -61,8 +61,21 @@ public final class LumiRecoveryState {
                 byte[] b=new byte[256];int n=in.read(b);if(n>0){int i=0;while(i<n&&b[i]!=0)i++;name=new String(b,0,i,StandardCharsets.UTF_8);}
             }
         }catch(IOException|RuntimeException ignored){}
-        return isRecoveryName(name,context.getApplicationInfo().processName);
+        return name;
     }
+    public static boolean isRecoveryProcess(Context context){return isRecoveryName(processName(context),context.getApplicationInfo().processName);}
+    public static boolean isEngineProcess(Context context){return context.getApplicationInfo().processName.equals(processName(context));}
+    public static boolean isAuxiliaryProcess(Context context){return isAuxiliaryName(processName(context),context.getApplicationInfo().processName);}
+    static boolean isAuxiliaryName(String process,String main){return isRecoveryName(process,main)||main!=null&&!main.isEmpty()&&(main+":control").equals(process);}
+    private static volatile boolean freshPausedEngine;
+    /** Called at the actual default process Application startup, before native/plugin initialization. */
+    public static void engineStarted(Context context){
+        if(isEngineProcess(context))freshPausedEngine=paused(context.getNoBackupFilesDir())||context.getSharedPreferences("lumi_bridge_050",Context.MODE_PRIVATE).getBoolean("pluginsPaused",false);
+    }
+    static boolean resumeReady(){return LumiControlProtocol.resumeAllowed(freshPausedEngine,LumiBridgePause.paused(),LumiBridgeService.active,
+        LumiSources.restoreBusy()||LumiLiveBridge.pending()||LumiRemoteParser.pending()||com.fongmi.android.tv.source.SourceManager.busy()||LumiSources.SWITCH.availablePermits()==0);}
+    static void resumed(){freshPausedEngine=false;}
+
     static boolean isRecoveryName(String process,String main){return main!=null&&!main.isEmpty()&&(main+":recovery").equals(process);}
     static final class OwnProcess {
         final int pid,uid;final String name;final String[] packages;
@@ -93,20 +106,25 @@ public final class LumiRecoveryState {
             return candidate(own,uid,self,main,pkg);
         }catch(RuntimeException unsupported){return -1;}
     }
-    enum Outcome{PERSIST_FAILED,PAUSED,STOPPED}
+    enum Outcome{PERSIST_FAILED,PAUSED,REQUESTED,STOPPED}
     /** Only called from RecoveryActivity's explicit local confirmation click. */
-    static Outcome confirmedExit(Context context){
-        if(!isRecoveryProcess(context))return Outcome.PERSIST_FAILED;
+    static Outcome confirmedExit(Context context){return confirmedExit(context,null);}
+    static Outcome confirmedExit(Context context,LumiControlClient control){
+        if(!isAuxiliaryProcess(context))return Outcome.PERSIST_FAILED;
         // Generic safety exit is a manual pause, not proof a provider requested verification.
         if(!writePause(context.getNoBackupFilesDir(),false))return Outcome.PERSIST_FAILED;
+        // If Android/hardware hides the worker from process enumeration, its
+        // already-connected local Binder may terminate itself independently of
+        // the engine's main/UI thread. This is only a dispatch, not proof of death.
         // Recovery process never writes pairing, subscription, fixed object or other preferences.
-        ActivityManager manager;try{manager=(ActivityManager)context.getSystemService(Context.ACTIVITY_SERVICE);}catch(RuntimeException unsupported){return Outcome.PAUSED;}
+        ActivityManager manager;try{manager=(ActivityManager)context.getSystemService(Context.ACTIVITY_SERVICE);}catch(RuntimeException unsupported){return control!=null&&control.signalStop()?Outcome.REQUESTED:Outcome.PAUSED;}
         int pid=observed(context,manager);
+        boolean requested=control!=null&&control.signalStop();
         try{context.stopService(new Intent(context,LumiBridgeService.class));}catch(RuntimeException ignored){}
-        if(pid<=0||observed(context,manager)!=pid)return Outcome.PAUSED;
+        if(pid<=0||observed(context,manager)!=pid)return requested?Outcome.REQUESTED:Outcome.PAUSED;
         try{
             android.os.Process.killProcess(pid); // Exact same app UID/name/PID; explicit local user action only.
             return Outcome.STOPPED;
-        }catch(RuntimeException denied){return Outcome.PAUSED;}
+        }catch(RuntimeException denied){return requested?Outcome.REQUESTED:Outcome.PAUSED;}
     }
 }

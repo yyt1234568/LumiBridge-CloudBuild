@@ -12,7 +12,6 @@ public class LumiBridgeService extends Service {
     private static final String CHANNEL="lumi_bridge_lan";
     static volatile boolean active;
     static volatile String advertisedName="", state="未启动";
-    private boolean startupChecked;
     private HandlerThread worker; private Handler queue;
     private PowerManager.WakeLock lock; private NsdManager nsd;
     private NsdManager.RegistrationListener listener; private String lastAddress="";
@@ -21,7 +20,7 @@ public class LumiBridgeService extends Service {
     static void start(Context c){Intent i=new Intent(c,LumiBridgeService.class);try{if(Build.VERSION.SDK_INT>=26)c.startForegroundService(i);else c.startService(i);}catch(RuntimeException blocked){state="系统限制后台启动，请从电视打开 LumiBridge";}}
     @Override public void onCreate(){super.onCreate();worker=new HandlerThread("LumiBridge");worker.start();queue=new Handler(worker.getLooper());nsd=(NsdManager)getSystemService(NSD_SERVICE);}
     @Override public int onStartCommand(Intent i,int flags,int id){
-        if(!LumiTrust.prefs().getBoolean("enabled",false)){stopSelf();return START_NOT_STICKY;}
+        if(!LumiTrust.prefs().getBoolean("enabled",false)||LumiBridgePause.paused()){active=false;LumiRequestLifecycle.invalidate();stopSelf();return START_NOT_STICKY;}
         try{
             Notification.Builder b;if(Build.VERSION.SDK_INT>=26){NotificationManager m=(NotificationManager)getSystemService(NOTIFICATION_SERVICE);if(m==null)throw new IllegalStateException();m.createNotificationChannel(new NotificationChannel(CHANNEL,"LumiBridge 局域网转接",NotificationManager.IMPORTANCE_LOW));b=new Notification.Builder(this,CHANNEL);}else b=new Notification.Builder(this);
             PendingIntent open=PendingIntent.getActivity(this,0,new Intent(this,LumiBridgeActivity.class),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
@@ -31,7 +30,7 @@ public class LumiBridgeService extends Service {
                 .addAction(new Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel,"安全退出面板",pause).build()).build();
             if(Build.VERSION.SDK_INT>=34)startForeground(5205,n,android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);else startForeground(5205,n);
         }catch(RuntimeException blocked){state="前台服务受限，请检查系统设置后重试";stopSelf();return START_NOT_STICKY;}
-        active=true;if(!startupChecked){startupChecked=true;LumiSources.restoreIfEmpty();}queue.removeCallbacks(health);queue.post(health);return START_STICKY;
+        if(!active){LumiRequestLifecycle.invalidate();active=true;}queue.removeCallbacks(health);queue.post(health);return START_STICKY;
     }
     private final Runnable health=new Runnable(){public void run(){if(!active)return;try{
         Server.get().ensureRunning();String lan=LumiSources.lan();if(!lan.equals(lastAddress)||listener==null){unregister();lastAddress=lan;if(!lan.isEmpty())register(lan);}
@@ -51,6 +50,6 @@ public class LumiBridgeService extends Service {
         };listener=callback;try{nsd.registerService(info,NsdManager.PROTOCOL_DNS_SD,callback);}catch(RuntimeException e){listener=null;}
     }
     private void unregister(){NsdManager.RegistrationListener old=listener;listener=null;advertisedName="";if(old!=null&&nsd!=null)try{nsd.unregisterService(old);}catch(RuntimeException ignored){}}
-    @Override public void onDestroy(){active=false;queue.removeCallbacks(health);queue.post(()->{unregister();releaseLock();worker.quitSafely();});LumiSources.clearGrants();if(state.equals("已就绪"))state="已停止";super.onDestroy();}
+    @Override public void onDestroy(){active=false;LumiRequestLifecycle.invalidate();queue.removeCallbacks(health);queue.post(()->{unregister();releaseLock();worker.quitSafely();});LumiSources.clearGrants();if(state.equals("已就绪"))state="已停止";super.onDestroy();}
     @Override public IBinder onBind(Intent i){return null;}
 }

@@ -86,9 +86,14 @@ final class LumiIndependentLive {
      * Never copy native getLives() into this independent owner scope. */
     static Candidate prepare(String token,String key,String url)throws Exception{
         if(!LumiTrust.stillGranted(token,key))throw LumiMediaContract.failure("subscription_grant_required","plugin_call");
+        final long epoch=LumiSources.operationEpoch();LumiRequestLifecycle.require(epoch);
         final String owner=owner(token);Session previous=session(owner);
-        List<Live> parsed=LumiLiveBridge.boundedWork(()->parse(url,fetch(url)),FETCH_MS+1000,"lumi-independent-live");
-        Session candidate=new Session(owner,url,parsed);
+        List<Live> parsed=LumiLiveBridge.boundedWork(()->{
+            LumiRequestLifecycle.require(epoch);
+            String raw=fetch(url,epoch);
+            LumiRequestLifecycle.require(epoch);return parse(url,raw);
+        },FETCH_MS+1000,"lumi-independent-live");
+        LumiRequestLifecycle.require(epoch);Session candidate=new Session(owner,url,parsed);
         // A pure direct playlist belongs to the native tvOS route, not to a bridge
         // transaction. Loaded dynamic declarations alone qualify; no new plugin load.
         boolean dynamic=false;for(Live live:parsed)if(LumiLiveBridge.dynamicAllowed(live)){dynamic=true;break;}
@@ -102,7 +107,7 @@ final class LumiIndependentLive {
             if(!LumiTrust.stillGranted(token,key)||LumiBridgePause.paused()||LumiSources.localPlayback()||!LumiBridgeService.active)
                 throw LumiLiveBridge.error("live_scope_changed");
             synchronized(LumiIndependentLive.class){
-                purge();if(SESSIONS.get(owner)!=previous)throw LumiLiveBridge.error("live_scope_changed");
+                purge();if(!LumiRequestLifecycle.valid(epoch)||SESSIONS.get(owner)!=previous)throw LumiLiveBridge.error("live_scope_changed");
                 if(CANDIDATES.size()>=16&&!CANDIDATES.containsKey(owner))throw LumiLiveBridge.error("busy");
                 CANDIDATES.put(owner,prepared);
             }
@@ -129,6 +134,7 @@ final class LumiIndependentLive {
         return candidate;
     }
     static Candidate confirm(String token,String key,String action,String id,String source,String previous)throws IOException{
+        final long epoch=LumiSources.operationEpoch();LumiRequestLifecycle.require(epoch);
         final String owner=owner(token);Candidate candidate=lookup(owner,id);
         if(!candidate.key.equals(key)||!candidate.session.id.equals(source)||!candidate.previousId.equals(previous))
             throw LumiLiveBridge.error("live_scope_changed");
@@ -147,7 +153,7 @@ final class LumiIndependentLive {
                 throw LumiLiveBridge.error("live_scope_changed");
             synchronized(LumiIndependentLive.class){
                 purge();
-                if(CANDIDATES.get(owner)!=candidate||!"pending".equals(candidate.state)||SESSIONS.get(owner)!=candidate.previous)
+                if(!LumiRequestLifecycle.valid(epoch)||CANDIDATES.get(owner)!=candidate||!"pending".equals(candidate.state)||SESSIONS.get(owner)!=candidate.previous)
                     throw LumiLiveBridge.error("live_candidate_expired");
                 if(commit){
                     if(candidate.previous==null&&SESSIONS.size()>=8)throw LumiLiveBridge.error("busy");
@@ -164,7 +170,8 @@ final class LumiIndependentLive {
         }
         return candidate;
     }
-    static String fetch(String url)throws IOException{
+    static String fetch(String url,long epoch)throws IOException{
+        LumiRequestLifecycle.require(epoch);
         // An explicit selected configuration only; no recursive child URL request,
         // no shared auth/cookies, no redirect, default platform certificate+hostname checks.
         if(!LumiRemoteParser.publicMedia(url))throw LumiLiveBridge.error("live_source_unavailable");
@@ -173,14 +180,22 @@ final class LumiIndependentLive {
             .authenticator(Authenticator.NONE).proxyAuthenticator(Authenticator.NONE).cookieJar(CookieJar.NO_COOKIES)
             .connectTimeout(FETCH_MS,TimeUnit.MILLISECONDS).readTimeout(FETCH_MS,TimeUnit.MILLISECONDS)
             .callTimeout(FETCH_MS,TimeUnit.MILLISECONDS).retryOnConnectionFailure(false).build();
-        Request request=new Request.Builder().url(address.toASCIIString()).header("User-Agent","okhttp/4.12.0").get().build();
-        try(Response response=client.newCall(request).execute()){
+        try{
+            // Transport creation may have been queued while the previous service
+            // generation was live. Check again before constructing and executing
+            // the actual network call, not merely after receiving its result.
+            LumiRequestLifecycle.require(epoch);
+            Request request=new Request.Builder().url(address.toASCIIString()).header("User-Agent","okhttp/4.12.0").get().build();
+            Call call=client.newCall(request);
+            LumiRequestLifecycle.require(epoch);
+            try(Response response=call.execute()){
             if(response.code()!=200)throw LumiLiveBridge.error("live_source_unavailable");
             ResponseBody body=response.body();if(body==null||body.contentLength()>MAX)throw LumiLiveBridge.error("live_list_too_large");
             try(InputStream in=body.byteStream();ByteArrayOutputStream out=new ByteArrayOutputStream()){
                 byte[] buffer=new byte[8192];int count;
                 while((count=in.read(buffer))!=-1){if(count>MAX-out.size())throw LumiLiveBridge.error("live_list_too_large");out.write(buffer,0,count);}
                 return new String(out.toByteArray(),StandardCharsets.UTF_8);
+            }
             }
         }finally{client.connectionPool().evictAll();client.dispatcher().executorService().shutdown();}
     }

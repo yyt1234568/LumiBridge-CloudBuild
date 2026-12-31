@@ -8,7 +8,7 @@ import os
 
 HERE = Path(__file__).resolve().parent
 PACKAGE = "com.fongmi.android.tv.server.process"
-NAMES = ["LumiIndependentLive","LumiLiveBridge","LumiUiBoundary","LumiRecoveryState","LumiRecoveryActivity","LumiMediaContract","LumiRemoteParser","LumiPlayerEvidence","LumiBridgePause","LumiSafeExitReceiver","LumiBridgeOrientation","LumiVerificationWindow","LumiGiteePins", "LumiGiteeFallback", "LumiGiteeHttp", "LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
+NAMES = ["LumiRequestLifecycle","LumiControlProtocol","LumiControlService","LumiControlClient","LumiIndependentLive","LumiLiveBridge","LumiUiBoundary","LumiRecoveryState","LumiRecoveryActivity","LumiMediaContract","LumiRemoteParser","LumiPlayerEvidence","LumiBridgePause","LumiSafeExitReceiver","LumiBridgeOrientation","LumiVerificationWindow","LumiGiteePins", "LumiGiteeFallback", "LumiGiteeHttp", "LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
 
 def edit_once(text, old, new):
     if text.count(new) == 1: return text
@@ -25,15 +25,17 @@ def prepare(root, check=False):
     nano=file("app/src/main/java/com/fongmi/android/tv/server/Nano.java")
     manifest=file("app/src/main/AndroidManifest.xml")
     lean=file("app/src/leanback/AndroidManifest.xml")
+    mobile=file("app/src/mobile/AndroidManifest.xml")
     planned={}
     g=edit_once(gradle.read_text(), 'applicationId "com.yingshicang.player"', 'applicationId "com.lumi.bridge.tv"')
     planned[gradle]=g # No ABI filter changes: upstream dual ARM split policy remains intact.
     # Recovery must not initialize plugin/library/diagnostic-upload machinery.
     application=file("app/src/main/java/com/fongmi/android/tv/App.java")
     ap=application.read_text();recover=PACKAGE+".LumiRecoveryState"
-    ap=edit_once(ap,"public void onCreate() {\n        super.onCreate();","public void onCreate() {\n        super.onCreate();\n        if ("+recover+".isRecoveryProcess(this)) return;")
-    ap=edit_once(ap,"super.onTrimMemory(level);\n        MemorySignal.trim(this, level);","super.onTrimMemory(level);\n        if ("+recover+".isRecoveryProcess(this)) return;\n        MemorySignal.trim(this, level);")
-    ap=edit_once(ap,"super.onLowMemory();\n        MemorySignal.low(this);","super.onLowMemory();\n        if ("+recover+".isRecoveryProcess(this)) return;\n        MemorySignal.low(this);")
+    ap=edit_once(ap,"public void onCreate() {\n        super.onCreate();","public void onCreate() {\n        super.onCreate();\n        if ("+recover+".isAuxiliaryProcess(this)) return;\n        "+recover+".engineStarted(this);")
+    ap=edit_once(ap,"super.attachBaseContext(base);\n        Init.set(base);","super.attachBaseContext(base);\n        if ("+recover+".isAuxiliaryProcess(base)) return;\n        Init.set(base);")
+    ap=edit_once(ap,"super.onTrimMemory(level);\n        MemorySignal.trim(this, level);","super.onTrimMemory(level);\n        if ("+recover+".isAuxiliaryProcess(this)) return;\n        MemorySignal.trim(this, level);")
+    ap=edit_once(ap,"super.onLowMemory();\n        MemorySignal.low(this);","super.onLowMemory();\n        if ("+recover+".isAuxiliaryProcess(this)) return;\n        MemorySignal.low(this);")
     boundary=PACKAGE+".LumiUiBoundary"
     ap=edit_once(ap,"private final List<Consumer<Activity>> waiting = new ArrayList<>();",
         "private final List<Consumer<Activity>> waiting = new ArrayList<>();\n    private long lumiWaitingSession=-1L;\n    private void lumiQueueSession(){long now="+boundary+".generation();if(lumiWaitingSession!=now){waiting.clear();lumiWaitingSession=now;}}")
@@ -67,13 +69,14 @@ def prepare(root, check=False):
     # Bind authorized local live proxy grants to this exact request before dispatch;
     # clear even on exceptional exits, because NanoHTTPD may reuse worker threads.
     serve='public Response serve(IHTTPSession session) {'
-    n=edit_once(n,serve,serve+"\n        try{return lumiServe(session);}finally{"+PACKAGE+".LumiSources.clearProxyContext();}\n    }\n    private Response lumiServe(IHTTPSession session){")
+    n=edit_once(n,serve,serve+"\n        try{return "+PACKAGE+".LumiSources.guardProxy(lumiServe(session));}finally{"+PACKAGE+".LumiSources.clearProxyContext();}\n    }\n    private Response lumiServe(IHTTPSession session){")
     planned[nano]=n
     proxyProcess=file("app/src/main/java/com/fongmi/android/tv/server/process/Proxy.java")
     pp=proxyProcess.read_text()
     pp=edit_once(pp,"Map<String, String> params = new java.util.HashMap<>(session.getParms());\n            params.putAll(session.getHeaders());\n            params.putAll(files);",
         "Map<String,String> params=new java.util.HashMap<>(session.getParms());\n            "+PACKAGE+".LumiLiveBridge.ProxyBinding live="+PACKAGE+".LumiSources.boundLiveProxy();\n            if(live==null){params.putAll(session.getHeaders());params.putAll(files);}else live.mediaHeaders(params,session.getHeaders());")
-    pp=edit_once(pp,"return createResponse(BaseLoader.get().proxy(params));","return createResponse(live==null?BaseLoader.get().proxy(params):live.proxy(params));")
+    pp=edit_once(pp,"return createResponse(BaseLoader.get().proxy(params));",""+PACKAGE+".LumiSources.requireProxy(epoch);return createResponse(live==null?BaseLoader.get().proxy(params):live.proxy(params));")
+    pp=edit_once(pp,'String name = "proxy." + lane;','String name = "proxy." + lane;\n            final Long epoch='+PACKAGE+'.LumiSources.proxyEpoch();')
     # Never repeat raw third-party exception messages in bridge-created media errors.
     pp=edit_once(pp,"} catch (Throwable e) {\n            e.printStackTrace();\n            return Nano.error(Objects.toString(e.getMessage(), e.toString()));",
         "} catch (Throwable e) {\n            if("+PACKAGE+".LumiSources.boundLiveProxy()!=null)return Nano.error(Objects.toString(\"Live source proxy unavailable\"));\n            e.printStackTrace();\n            return Nano.error(Objects.toString(e.getMessage(), e.toString()));")
@@ -288,9 +291,9 @@ def prepare(root, check=False):
         "Callable<String> playerCall=() -> spider.playerContent(flag,id,VodConfig.get().getFlags());\n                playerContent=Boolean.TRUE.equals(LUMI_BRIDGE.get())||!"+boundary+".localInteractive()?spiderCall(spider,\"player\",Constant.TIMEOUT_VOD,playerCall):loginAwareCall(spider,\"player\",Constant.TIMEOUT_VOD,playerCall);")
     # Carry the same explicit remote probe into the actual bounded spider worker.
     sa=edit_once(sa,"return crawlerCall(spider, op, () -> WoggAddressCompatibility.call(spider, budgetMillis, () -> {}, operation));",
-        "Callable<T> lumen="+boundary+".carry(operation);\n        return crawlerCall(spider,op,()->WoggAddressCompatibility.call(spider,budgetMillis,()->{},lumen));")
+        "Callable<T> lumen="+boundary+".carry(operation);\n        return crawlerCall(spider,op,()->WoggAddressCompatibility.call(spider,budgetMillis,"+boundary+"::requireCurrent,lumen));")
     sa=edit_once(sa,"return crawlerCall(spider, op, () -> WoggAddressCompatibility.call(spider, remaining, paused, () -> {}, operation));",
-        "Callable<T> lumen="+boundary+".carry(operation);\n        return crawlerCall(spider,op,()->WoggAddressCompatibility.call(spider,remaining,paused,()->{},lumen));")
+        "Callable<T> lumen="+boundary+".carry(operation);\n        return crawlerCall(spider,op,()->WoggAddressCompatibility.call(spider,remaining,paused,"+boundary+"::requireCurrent,lumen));")
     sa=edit_once(sa,"return gatedCall(spider, scope, bounded(api, operation));",
         "return gatedCall(spider,scope,bounded(api,"+boundary+".carry(operation)));")
     sa=edit_once(sa,"() -> spiderCall(spider, \"homeVideo\", left, spider::homeVideoContent));",
@@ -492,6 +495,7 @@ def prepare(root, check=False):
     j=edit_once(j,proxy,f'Method method = recent != null && {pin}.permitted(lumiFixedKeys.get(recent)) ? methods.get(recent) : null;')
     other='filter(e -> !e.getKey().equals(recent)).map(e -> proxyInvoke'
     j=edit_once(j,other,f'filter(e -> !e.getKey().equals(recent)&&{pin}.permitted(lumiFixedKeys.get(e.getKey()))).map(e -> proxyInvoke')
+    j=edit_once(j,'private static void checkCancellation() {','private static void checkCancellation() {\n        '+pause+'.requirePlugin();')
     beforeExecute='private void load(String key, File file, String sha) {'
     j=edit_once(j,beforeExecute,beforeExecute+'\n        '+PACKAGE+'.LumiBridgePause.requirePlugin();')
     marker="    private DexClassLoader requireRecentLoader() {"
@@ -525,11 +529,13 @@ def prepare(root, check=False):
     artifact=file("app/src/main/java/com/fongmi/android/tv/api/loader/JarArtifact.java")
     art=artifact.read_text()
     for old,extra in [
-        ('loader.load(target, sha);\n            mark(marker, sha, identity, now);','loader.load(target, sha);\n            '+trace+'.cache("cache_matching_md5",true);\n            mark(marker, sha, identity, now);'),
+        ('loader.load(target, sha);\n            mark(marker, sha, identity, now);','loader.load(target, sha);\n            checkCanceled();'+trace+'.cache("cache_matching_md5",true);\n            mark(marker, sha, identity, now);'),
         ('validate(staged, expectedMd5);\n                    downloaded = true;','validate(staged, expectedMd5);\n                    '+trace+'.cache("artifact_validated",!expectedMd5.isEmpty());\n                    downloaded = true;'),
         ('loader.load(target, sha);\n                    return; // A fallback never renews its own age.','loader.load(target, sha);\n                    '+trace+'.cache("cache_fallback_verified",true);\n                    return; // A fallback never renews its own age.')]:
         art=edit_once(art,old,extra)
     art=edit_once(art,'failure = e;','failure = e;\n                    '+trace+'.markFailure("jar_download",e);')
+    art=edit_once(art,"private static void checkCanceled() {","private static void checkCanceled() {\n        "+pause+".requirePlugin();")
+    art=edit_once(art,"loader.load(target, sha);\n                mark(marker, sha, identity, now);","loader.load(target, sha);\n                checkCanceled();mark(marker, sha, identity, now);")
     planned[artifact]=art
 
     # Verified clients alone attach safe route evidence to the existing thrown exception.
@@ -579,16 +585,19 @@ def prepare(root, check=False):
     if 'android:label="@string/app_name"' in m:
         m=edit_once(m,'android:label="@string/app_name"','android:label="LumiBridge"')
     elif not re.search(r'<application\b[^>]*android:label="LumiBridge"',m,re.S):raise ValueError("无法确认现有应用名称")
+    permission='    <permission android:name="${applicationId}.permission.LOCAL_CONTROL" android:protectionLevel="signature" />\n    <uses-permission android:name="${applicationId}.permission.LOCAL_CONTROL" />\n\n'
+    m=edit_once(m,'    <application',permission+'    <application')
     # Preserve the cloud repository's manifest-merge fix.
     m=edit_once(m, 'tools:replace="android:allowBackup"', 'tools:replace="android:allowBackup,android:label"')
     block=f'''        <!-- LumiBridge 0.5 · runtime LAN pairing; no exported service. -->
-        <activity android:name="{PACKAGE}.LumiBridgeActivity" android:exported="true" android:label="LumiBridge" android:screenOrientation="unspecified" android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize">
+        <activity android:name="{PACKAGE}.LumiBridgeActivity" android:exported="true" android:process=":control" android:taskAffinity="com.lumi.bridge.tv.control" android:launchMode="singleTask" android:excludeFromRecents="false" android:label="LumiBridge" android:screenOrientation="unspecified" android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize">
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /><category android:name="android.intent.category.LEANBACK_LAUNCHER" /></intent-filter>
         </activity>
         <!-- Separate launcher opens a local confirmation page only; no command/PID Intent extras. -->
         <activity android:name="{PACKAGE}.LumiRecoveryActivity" android:exported="true" android:process=":recovery" android:taskAffinity="com.lumi.bridge.tv.recovery" android:label="LumiBridge 安全退出" android:excludeFromRecents="false">
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /><category android:name="android.intent.category.LEANBACK_LAUNCHER" /></intent-filter>
         </activity>
+        <service android:name="{PACKAGE}.LumiControlService" android:exported="false" android:permission="${{applicationId}}.permission.LOCAL_CONTROL" />
         <service android:name="{PACKAGE}.LumiBridgeService" android:exported="false" android:foregroundServiceType="connectedDevice" />
         <receiver android:name="{PACKAGE}.LumiSafeExitReceiver" android:exported="false" />
         <receiver android:name="{PACKAGE}.LumiBootReceiver" android:exported="false">
@@ -601,7 +610,19 @@ def prepare(root, check=False):
         pat=r'<intent-filter>\s*<action android:name="android.intent.action.MAIN"\s*/>\s*<category android:name="android.intent.category.LAUNCHER"\s*/>\s*<category android:name="android.intent.category.LEANBACK_LAUNCHER"\s*/>\s*</intent-filter>'
         leantext,count=re.subn(pat,'<!-- LumiBridge launcher in main manifest. -->',leantext)
         if count!=1:raise ValueError("上游电视启动器结构不匹配")
-    ET.fromstring(leantext);planned[lean]=leantext
+    def private_native_launcher(value):
+        pattern=r'(<activity\b(?:(?!>).)*android:name="\.ui\.activity\.HomeActivity"(?:(?!>).)*android:exported=")true(")'
+        value,changed=re.subn(pattern,r'\g<1>false\2',value,count=1,flags=re.S)
+        if changed!=1 and not re.search(r'<activity\b(?:(?!>).)*android:name="\.ui\.activity\.HomeActivity"(?:(?!>).)*android:exported="false"',value,re.S):
+            raise ValueError("No exact native HomeActivity declaration")
+        return value
+    leantext=private_native_launcher(leantext);ET.fromstring(leantext);planned[lean]=leantext
+    mobiletext=mobile.read_text()
+    if '<!-- LumiBridge launcher in main manifest. -->' not in mobiletext:
+        pat=r'<intent-filter>\s*<action android:name="android.intent.action.MAIN"\s*/>\s*<category android:name="android.intent.category.LAUNCHER"\s*/>\s*</intent-filter>'
+        mobiletext,count=re.subn(pat,'<!-- LumiBridge launcher in main manifest. -->',mobiletext)
+        if count!=1:raise ValueError("Unexpected native mobile launcher")
+    mobiletext=private_native_launcher(mobiletext);ET.fromstring(mobiletext);planned[mobile]=mobiletext
     for name in NAMES:
         dest=file("app/src/main/java/com/fongmi/android/tv/server/process/"+name+".java")
         value=(HERE/(name+".java")).read_text()

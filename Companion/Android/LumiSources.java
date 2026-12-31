@@ -28,6 +28,9 @@ import java.util.regex.*;
 public final class LumiSources implements Process {
     static final Gson JSON=new Gson();
     static final Semaphore SLOTS = new Semaphore(5);
+    private static final ThreadLocal<Long> STOP_SENSITIVE=new ThreadLocal<>();
+    static Long requestEpoch(){return STOP_SENSITIVE.get();}
+    static long operationEpoch(){Long e=requestEpoch();return e==null?LumiRequestLifecycle.generation():e;}
     private static final Semaphore CONTROL = new Semaphore(3);
     static final Semaphore SWITCH = new Semaphore(1);
     // Fair read/write exclusion: concurrent catalog calls remain supported, but a
@@ -57,8 +60,8 @@ public final class LumiSources implements Process {
     private static final class SourceScope {
         final VodConfig config=VodConfig.get();
         final String id=sourceId();
-        final long revision=VodConfig.getDiscoveryRevision();
-        boolean current(){return config!=null&&VodConfig.get()==config&&revision==VodConfig.getDiscoveryRevision()&&id.equals(sourceId())&&!SourceManager.busy()&&!restoreBusy()&&!localPlayback();}
+        final long revision=VodConfig.getDiscoveryRevision(),epoch=operationEpoch();
+        boolean current(){return LumiRequestLifecycle.valid(epoch)&&config!=null&&VodConfig.get()==config&&revision==VodConfig.getDiscoveryRevision()&&id.equals(sourceId())&&!SourceManager.busy()&&!restoreBusy()&&!localPlayback();}
     }
     static volatile String lastSiteFailure = "";
     private static volatile SiteDiagnostic latestSite;
@@ -68,14 +71,28 @@ public final class LumiSources implements Process {
     }
     static final Pattern LOOP=Pattern.compile("(?i)http://(?:127\\.0\\.0\\.1|localhost):[0-9]{1,5}/");
     private static final class Grant{
-        final long expiry;final LumiLiveBridge.ProxyBinding bound;final boolean ambiguous;
-        Grant(long expiry,LumiLiveBridge.ProxyBinding bound,boolean ambiguous){this.expiry=expiry;this.bound=bound;this.ambiguous=ambiguous;}
+        final long expiry,epoch;final LumiLiveBridge.ProxyBinding bound;final boolean ambiguous;
+        Grant(long expiry,LumiLiveBridge.ProxyBinding bound,boolean ambiguous){this.expiry=expiry;this.epoch=operationEpoch();this.bound=bound;this.ambiguous=ambiguous;}
     }
     private static final Map<String,Grant> grants=new LinkedHashMap<>();
     private static final ThreadLocal<LumiLiveBridge.ProxyBinding> BOUND_PROXY=new ThreadLocal<>();
-    public static void clearProxyContext(){BOUND_PROXY.remove();}
+    private static final ThreadLocal<Long> PROXY_EPOCH=new ThreadLocal<>();
+    public static void clearProxyContext(){BOUND_PROXY.remove();PROXY_EPOCH.remove();}
+    public static Long proxyEpoch(){return PROXY_EPOCH.get();}
+    public static void requireProxy(Long epoch)throws IOException{if(epoch!=null)LumiRequestLifecycle.require(epoch);}
+    public static Response guardProxy(Response response){
+        final Long epoch=proxyEpoch();if(epoch==null||response==null)return response;
+        if(!LumiRequestLifecycle.valid(epoch)){try{response.close();}catch(IOException ignored){}return reply(Status.SERVICE_UNAVAILABLE,"{\"ok\":false,\"error\":\""+LumiRequestLifecycle.failure(epoch)+"\"}");}
+        final InputStream input=response.getData();
+        if(input!=null)response.setData(new java.io.FilterInputStream(input){
+            @Override public int read()throws IOException{requireProxy(epoch);int n=super.read();requireProxy(epoch);return n;}
+            @Override public int read(byte[] bytes,int offset,int length)throws IOException{requireProxy(epoch);int n=super.read(bytes,offset,length);requireProxy(epoch);return n;}
+            @Override public long skip(long n)throws IOException{requireProxy(epoch);long skipped=super.skip(n);requireProxy(epoch);return skipped;}
+        });
+        return response;
+    }
     public static LumiLiveBridge.ProxyBinding boundLiveProxy(){return BOUND_PROXY.get();}
-    static synchronized void clearGrants(){grants.clear();LumiLiveBridge.clear();LumiIndependentLive.clear();}
+    static synchronized void clearGrants(){for(Grant g:grants.values())if(g.bound!=null)g.bound.revoked=true;grants.clear();LumiLiveBridge.clear();LumiIndependentLive.clear();}
     static synchronized void revokeLiveGrants(String owner,String source,String id){
         grants.entrySet().removeIf(e->{LumiLiveBridge.ProxyBinding bound=e.getValue().bound;
             if(bound==null||!bound.matches(owner,source,id))return false;
@@ -87,6 +104,7 @@ public final class LumiSources implements Process {
             bound.revoked=true;return true;});
     }
     private static synchronized void grant(String peer,String url,LumiLiveBridge.ProxyBinding bound){
+        if(!LumiRequestLifecycle.valid(operationEpoch()))return;
         try{URI u=new URI(url);if(!"/proxy".equals(u.getRawPath())&&!u.getRawPath().startsWith("/proxy/"))return;
             String key=peer+" "+u.getRawPath()+"?"+(u.getRawQuery()==null?"":u.getRawQuery());
             long now=SystemClock.elapsedRealtime();Grant previous=grants.get(key);
@@ -101,13 +119,21 @@ public final class LumiSources implements Process {
         if(LumiBridgePause.paused()||localPlayback()||!LumiBridgeService.active||s.getMethod()!=NanoHTTPD.Method.GET||hasOrigin(s))return false;
         String peer=LumiTrust.ipv4(raw);if(peer.isEmpty())return false;
         String key=peer+" "+path+"?"+(s.getQueryParameterString()==null?"":s.getQueryParameterString());
-        Grant allowed=grants.get(key);if(allowed==null||allowed.ambiguous||SystemClock.elapsedRealtime()>=allowed.expiry)return false;
-        if(allowed.bound!=null)BOUND_PROXY.set(allowed.bound);return true;
+        Grant allowed=grants.get(key);if(allowed==null||allowed.ambiguous||!LumiRequestLifecycle.valid(allowed.epoch)||SystemClock.elapsedRealtime()>=allowed.expiry)return false;
+        PROXY_EPOCH.set(allowed.epoch);if(allowed.bound!=null)BOUND_PROXY.set(allowed.bound);return true;
     }
     public boolean isRequest(IHTTPSession s,String p){return p.startsWith("/lumi/");}
     static boolean hasOrigin(IHTTPSession s){for(String key:s.getHeaders().keySet())if("origin".equalsIgnoreCase(key))return true;return false;}
     static String header(IHTTPSession s,String key){for(Map.Entry<String,String> v:s.getHeaders().entrySet())if(key.equalsIgnoreCase(v.getKey()))return v.getValue();return "";}
     static Response reply(Status status,String body){
+        Long epoch=STOP_SENSITIVE.get();
+        if(epoch!=null){
+            String stopped=LumiRequestLifecycle.failure(epoch);
+            if(!stopped.isEmpty()){
+                status="not_available".equals(stopped)?Status.SERVICE_UNAVAILABLE:Status.CONFLICT;
+                body="{\"ok\":false,\"error\":\""+stopped+"\"}";LumiTrace.error(stopped);
+            }
+        }
         LumiTrace.http(status.getRequestStatus());
         Response r=NanoHTTPD.newFixedLengthResponse(status,"application/json; charset=utf-8",body);
         r.addHeader("Cache-Control","no-store");r.addHeader("Referrer-Policy","no-referrer");r.addHeader("X-Content-Type-Options","nosniff");
@@ -356,11 +382,12 @@ public final class LumiSources implements Process {
             CompletableFuture<String> result=new CompletableFuture<>();
             java.util.concurrent.atomic.AtomicReference<VodConfig> attempt=new java.util.concurrent.atomic.AtomicReference<>();
             Config saved=SourceManager.save(pendingHost(url),url); // Database work stays on the request thread.
-            final long deadline=SystemClock.elapsedRealtime()+60000;
+            final long deadline=SystemClock.elapsedRealtime()+60000,epoch=operationEpoch();
             final LumiTrace.Context correlation=LumiTrace.capture();
+            try(LumiUiBoundary.Scope remote=LumiUiBoundary.remote()){
             App.post(()->{
                 try(LumiTrace.Scope carried=LumiTrace.carry(correlation)){
-                    if(LumiBridgePause.paused()){result.complete(LumiBridgePause.reason());return;}
+                    String interrupted=LumiRequestLifecycle.failure(epoch);if(!interrupted.isEmpty()){result.complete(interrupted);return;}
                     if(SystemClock.elapsedRealtime()>=deadline){result.complete("load_timeout");return;}
                     if(!LumiBridgeService.active||!LumiTrust.auth(token)){result.complete("not_available");return;}
                     if(signedKey!=null&&!LumiTrust.stillGranted(token,signedKey)){result.complete("subscription_grant_required");return;}
@@ -369,14 +396,15 @@ public final class LumiSources implements Process {
                     if(reload&&!url.equals(VodConfig.getUrl())){result.complete("source_changed");return;}
                     Callback callback=new Callback(){
                         @Override public void start(){attempt.set(VodConfig.get());}
-                        @Override public void success(){result.complete("ok");}
+                        @Override public void success(){String stopped=LumiRequestLifecycle.failure(epoch);result.complete(stopped.isEmpty()?"ok":stopped);}
                         @Override public void error(){result.complete("load_failed");}
                         @Override public void error(String ignored){result.complete("load_failed");}
                     };
                     if(reload)SourceManager.reload(saved,callback);else SourceManager.activate(saved,callback);
                 }catch(RuntimeException | LinkageError failed){result.complete("load_failed");}
-            });
+            });}
             String outcome=result.get(60,TimeUnit.SECONDS);
+            String stopped=LumiRequestLifecycle.failure(epoch);if(!stopped.isEmpty())return error(Status.CONFLICT,stopped);
             if(!"ok".equals(outcome)){
                 if("load_failed".equals(outcome)&&attempt.get()!=null){
                     JsonObject report=new JsonObject();LumiDiagnostics.describe(report,attempt.get());LumiDiagnostics.describePin(report,token);
@@ -434,11 +462,12 @@ public final class LumiSources implements Process {
     private static volatile long restoreUntil;
     static boolean restoreBusy(){return restoreUntil>SystemClock.elapsedRealtime();}
     // Invoked from the service main thread just once per service lifetime. Upstream's own crash guard remains active.
-    static void restoreIfEmpty(){
-        if(!SOURCE.writeLock().tryLock())return;
+    static void restoreIfEmpty(){restoreIfEmpty(LumiRequestLifecycle.generation());}
+    static void restoreIfEmpty(long epoch){
+        if(!LumiRequestLifecycle.valid(epoch)||!SOURCE.writeLock().tryLock())return;
         try {
         VodConfig config=VodConfig.get();
-        if(LumiBridgePause.paused()||!LumiBridgeService.active||SourceManager.busy()||SWITCH.availablePermits()==0||restoreBusy()||(LumiRemoteParser.pending()||LumiLiveBridge.pending())||localPlayback()
+        if(!LumiRequestLifecycle.valid(epoch)||LumiBridgePause.paused()||!LumiBridgeService.active||SourceManager.busy()||SWITCH.availablePermits()==0||restoreBusy()||(LumiRemoteParser.pending()||LumiLiveBridge.pending())||localPlayback()
                 ||config==null||config.getSites()!=null&&!config.getSites().isEmpty())return;
         restoreUntil=SystemClock.elapsedRealtime()+60000;
         final long owner=restoreUntil;
@@ -451,6 +480,7 @@ public final class LumiSources implements Process {
         }finally{SOURCE.writeLock().unlock();}
     }
     @Override public Response doResponse(IHTTPSession s,String path,Map<String,String> files){
+        final long entryEpoch=LumiRequestLifecycle.generation();
         String peer=LumiTrust.ipv4(s.getRemoteIpAddress()),lan=lan();
         if(!LumiBridgeService.active||peer.isEmpty()||hasOrigin(s)||lan.isEmpty()||!lan.substring(7).equalsIgnoreCase(header(s,"host")))return error(Status.FORBIDDEN,"not_available");
         String[] parts = path.split("/", -1);
@@ -465,7 +495,7 @@ public final class LumiSources implements Process {
             Thread.currentThread().interrupt();
             return error(Status.SERVICE_UNAVAILABLE, "interrupted");
         }
-        LumiTrace.Scope requestTrace=null;
+        LumiTrace.Scope requestTrace=null;LumiRequestLifecycle.Registration work=null;
         try{boolean get=s.getMethod()==NanoHTTPD.Method.GET,post=s.getMethod()==NanoHTTPD.Method.POST;
             if(parts.length==3&&parts[2].equals("pair")){
                 if(get){JsonObject j=new JsonObject();j.addProperty("method","POST");return ok(j);}if(!post)return error(Status.METHOD_NOT_ALLOWED,"method");
@@ -486,6 +516,10 @@ public final class LumiSources implements Process {
             if(parts.length!=4||!LumiTrust.auth(parts[2]))return error(Status.NOT_FOUND,"not_found");
             String route=parts[3],token=parts[2],cap=LumiTrust.grant(token);VodConfig v=VodConfig.get();
             if("missing".equals(cap))return error(Status.NOT_FOUND,"not_found");
+            if(siteCall||Arrays.asList("config","switch","reload","switchLive","commitLive","liveConfig","pinCandidate","pinApprove").contains(route)){
+                STOP_SENSITIVE.set(entryEpoch);work=LumiRequestLifecycle.track(entryEpoch);
+                String stale=LumiRequestLifecycle.failure(entryEpoch);if(!stale.isEmpty())return error("not_available".equals(stale)?Status.SERVICE_UNAVAILABLE:Status.CONFLICT,stale);
+            }
             // A v2 pairing code alone is insufficient even to fetch or invoke a plugin route.
             if("pending".equals(cap)&&!"status".equals(route))return error(Status.FORBIDDEN,"subscription_grant_required");
             // Local safety pause cannot be cleared by a paired remote device, even a valid signed switch.
@@ -615,7 +649,7 @@ public final class LumiSources implements Process {
                 }finally{if(locked)SOURCE.readLock().unlock();if(playing)PLAY.release();}
             }
             return error(Status.NOT_FOUND,"not_found");
-        }catch(IllegalArgumentException|IllegalStateException|JsonParseException e){LumiTrace.failure(e);return error(Status.BAD_REQUEST,"invalid_request");}catch(InterruptedException e){Thread.currentThread().interrupt();return error(Status.SERVICE_UNAVAILABLE,"interrupted");}catch(Exception e){LumiTrace.failure(e);return error(Status.INTERNAL_ERROR,"unavailable");}finally{if(requestTrace!=null)requestTrace.close();permits.release();}
+        }catch(IllegalArgumentException|IllegalStateException|JsonParseException e){LumiTrace.failure(e);return error(Status.BAD_REQUEST,"invalid_request");}catch(InterruptedException e){Thread.currentThread().interrupt();return error(Status.SERVICE_UNAVAILABLE,"interrupted");}catch(Exception e){LumiTrace.failure(e);return error(Status.INTERNAL_ERROR,"unavailable");}finally{if(work!=null)work.close();STOP_SENSITIVE.remove();if(requestTrace!=null)requestTrace.close();permits.release();}
     }
     private Response switchLive(String url,String token,String key)throws InterruptedException{
         if(!SWITCH.tryAcquire())return error(Status.CONFLICT,"busy");
@@ -800,9 +834,11 @@ public final class LumiSources implements Process {
             try{result=SiteApi.lumiPlayerContent(key,p.containsKey("flag")?p.get("flag"):"",p.get("play"),quality);}
             catch(Exception failed){throw LumiPlayerEvidence.mark(failed,"plugin_call","plugin_call_failed");}
             catch(LinkageError failed){throw LumiPlayerEvidence.mark(failed,"plugin_call","plugin_call_failed");}
+            LumiRequestLifecycle.require(scope.epoch);
             if(result!=null&&result.getDrm()!=null)throw LumiRemoteParser.failure("drm_required","parser_select");
             if(parser!=null&&!scope.current())throw LumiRemoteParser.failure("source_changed","parser_select");
             LumiRemoteParser.Resolved parsed=parser==null?null:LumiRemoteParser.resolve(parser,scope.config,site,result);
+            LumiRequestLifecycle.require(scope.epoch);
             try {
             JsonObject item = new JsonObject();
             if(result==null||result.getRealUrl()==null||result.getRealUrl().isEmpty())throw new IOException("Player address unavailable");
