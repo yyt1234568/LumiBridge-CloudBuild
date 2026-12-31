@@ -1,4 +1,4 @@
-# LumiBridge 0.5.2（Build 20）：安卓电视解析节点
+# LumiBridge 0.6.0（Build 21）：安卓电视解析节点
 
 本目录是 [LuckyWDGS/YingShiCang](https://github.com/LuckyWDGS/YingShiCang) 的 **独立 TV 安装包源码补丁**，不是原版 APK 自带的服务。包名 `com.lumi.bridge.tv`，Java 命名空间保持上游兼容。不会覆盖原影视仓，不需要 Google 服务、root 或实体 Apple TV。针对可安装兼容 Android APK 的 ARM 电视或电视盒子；电视品牌名称本身不代表其系统开放 APK 或一定允许后台运行。
 
@@ -91,3 +91,12 @@ JSON 中包含回环 URL 的字段统一把本机 `127.0.0.1` / `localhost` 的�
 - /pinCandidate、/pinApprove、/pinRevoke 均使用 /switchChallenge 签发的一次性 60 秒 nonce，P-256 DER 签名域 LumiBridge-pin-v1，UTF8 换行字段依次为 token SHA256 base64url、nonce、candidate/approve/revoke、sourceDigest、declarationDigest、commit、blob、decimal size。候选使用空 commit/blob、size 0；授权与撤销绑定同一候选及作用域。授权候选 5 分钟内有效，只有完整原始订阅和插件声明的 SHA256（含原始 query）匹配、原配对设备仍被授权时才可用；不用再确认同一固定对象。
 - 选定后的重新同步仍先走完整原始 HTTPS URL。只有指定 CDN 的真实 TLS 失败才尝试官方固定 Blob HTTPS API。内容须匹配已批准 blob SHA（Git 对象头+字节）与大小，最大 8 MiB、15 秒、Base64 严格校验及上游 JarArtifact DEX/ZIP 门禁。平台证书/域名验证与访问限制不变。固定替代与原始下载分别使用独立随机 pinId 的磁盘路径、标记及独立 loader key；没有原始校验值时绝不把替代字节写入原 URL 的缓存。每次读取固定缓存重算 Git blob hash。跨订阅、声明变化或撤销后不允许复用旧固定加载器及其代理；已执行的插件可能留在进程中，撤销后重新同步，必要时重启节点。
 - status/switch/site 诊断增加 pinState（unselected/candidate_ready/approved/used/failed/not_required）、双 scope digest、已知固定 commit/blob/size 和安全原因 artifactFallbackReasons；approved 不等于已下载，used 不等于所有站点可播。报告不输出原地址、query、用户名、cookie 或 token。无真实第三方插件用于自动化验收。
+
+
+### 0.6.0（Build 21）：对齐真实上游配置、站点与直播语义
+
+- 上游固定提交继续使用 LuckyWDGS/YingShiCang `d46ad2509ac3e95d7458462de792a5d90bee2e02`。本轮 GitHub 官方比较 API 确认该提交与当时 main 完全一致；不更换上游、不重写已通过验收的配对/插件协议。
+- 依据上游 Site 的 `getCategories()/isQuickSearch()/isChangeable()/isIndex()/getTimeout()`，桥接 config.sites 额外导出有序去重的 categories、quickSearch/changeable/indexs（0/1）、timeout（秒；毫秒向上取整，限 1–120）。原站点 type=3 映射 type=4 的本机桥接路径保留；不返回原 crawler api、ext、jar 或站点身份头，也不把直连源重复迁入桥接。
+- 上游 SiteApi.playerContent 继续负责实际插件请求；补全明确非敏感的 Accept、Accept-Language、X-Requested-With，保留已有 User-Agent/Referer/Origin/Cookie，由 tvOS 继续严格匹配实际播放目标，同源 Cookie 隔离不放松；拒绝 Authorization、未知头、超长及控制字符注入。
+- 上游 VodConfig 告知 LiveConfig.parse(object) 时，若共享 JAR 声明与当前已批准固定备用完全一致，则直播使用与点播同一个受保护虚拟装载键；变更原声明、撤销或切源不适用。独立直播配置 loadPlugin=true 保持原始逻辑。导出已解析直播组时过滤安卓本机收藏组 Group.isKeep() 和密码组，保留公开可用组及播放/EPG信息。
+- 仍维持已有站点查询、直播组/URL、签名固定版本、诊断协议。未新增会改变安卓正在播放内容或本机活跃直播源的远程直播解析端点；针对另一个未解析的插件直播源，不承诺其已能远程按需启动。实际未知第三方插件不用于开发和自动化测试。

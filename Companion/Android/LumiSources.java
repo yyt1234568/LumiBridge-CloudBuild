@@ -82,7 +82,30 @@ public final class LumiSources implements Process {
         if(e.isJsonObject()){JsonObject o=new JsonObject();for(Map.Entry<String,JsonElement>x:e.getAsJsonObject().entrySet())o.add(x.getKey(),rewrite(x.getValue(),lan,peer));return o;}
         if(!e.getAsJsonPrimitive().isString()||lan.isEmpty())return e;String old=e.getAsString(),v=LOOP.matcher(old).replaceAll(Matcher.quoteReplacement(lan+"/"));if(!v.equals(old)&&v.startsWith(lan+"/"))grant(peer,v);return new JsonPrimitive(v);
     }
-    static JsonArray siteList(VodConfig v){JsonArray a=new JsonArray();if(v==null||v.getSites()==null)return a;for(Site site:v.getSites()){if(!visible(site))continue;JsonObject row=new JsonObject();row.addProperty("name",site.getName());row.addProperty("key",site.getKey());row.addProperty("api","./s-"+label(site.getKey()));row.addProperty("type",4);row.addProperty("searchable",site.isSearchable()?1:0);a.add(row);}return a;}
+    /** Export only safe Site capabilities needed by a remote television, never crawler URL/ext/headers. */
+    static JsonArray siteList(VodConfig v){
+        JsonArray a=new JsonArray();if(v==null||v.getSites()==null)return a;
+        for(Site site:v.getSites()){
+            if(!visible(site))continue;JsonObject row=new JsonObject();
+            row.addProperty("name",site.getName());row.addProperty("key",site.getKey());
+            row.addProperty("api","./s-"+label(site.getKey()));row.addProperty("type",4);
+            row.addProperty("searchable",site.isSearchable()?1:0);
+            row.addProperty("quickSearch",site.isQuickSearch()?1:0);
+            row.addProperty("changeable",site.isChangeable()?1:0);
+            row.addProperty("indexs",site.isIndex()?1:0);
+            // Upstream Site.getTimeout() is milliseconds. TVBox configuration fields use seconds.
+            // The bridge's independent hard ceilings remain unchanged.
+            long timeout=site.getTimeout();
+            row.addProperty("timeout",Math.max(1,Math.min(120,timeout<=0?1:1+(timeout-1)/1000)));
+            JsonArray categories=new JsonArray();Set<String> seen=new LinkedHashSet<>();
+            if(site.getCategories()!=null)for(String name:site.getCategories()){
+                if(categories.size()>=128)break;
+                if(name==null||name.length()>256||name.chars().anyMatch(Character::isISOControl))continue;
+                String clean=name.trim();if(!clean.isEmpty()&&seen.add(clean))categories.add(new JsonPrimitive(clean));
+            }
+            row.add("categories",categories);a.add(row);
+        }return a;
+    }
     static boolean visible(Site site){return site!=null&&Integer.valueOf(3).equals(site.getType())&&!site.isHide()&&site.getKey()!=null&&!site.getKey().isEmpty();}
     static JsonElement tree(Object value){if(value instanceof Collection)return JSON.toJsonTree(new ArrayList<>((Collection<?>)value));if(value instanceof Map)return JSON.toJsonTree(new LinkedHashMap<>((Map<?,?>)value));return JSON.toJsonTree(value);}
     static JsonArray parses(VodConfig v){JsonArray a=new JsonArray();if(v!=null&&v.getParses()!=null)for(com.fongmi.android.tv.bean.Parse p:v.getParses()){if(p==null)continue;JsonObject j=new JsonObject();j.addProperty("name",p.getName());j.addProperty("type",p.getType());j.addProperty("url",p.getUrl());if(p.getHeader()!=null)j.add("header",tree(p.getHeader()));a.add(j);}return a;}
@@ -90,7 +113,7 @@ public final class LumiSources implements Process {
     static JsonArray groups(Live live){
         JsonArray groups=new JsonArray();
         if(live.getGroups()!=null)for(Group group:live.getGroups()){
-            if(group==null||group.getPass()!=null&&!group.getPass().isEmpty())continue;
+            if(group==null||group.isKeep()||group.getPass()!=null&&!group.getPass().isEmpty())continue;
             JsonArray channels=new JsonArray();
             if(group.getChannel()!=null)for(Channel ch:group.getChannel()){
                 if(ch==null||ch.getUrls()==null||ch.getUrls().isEmpty())continue;
@@ -286,7 +309,7 @@ public final class LumiSources implements Process {
             }
             if(!get)return error(Status.METHOD_NOT_ALLOWED,"method");
             if(route.equals("status")){
-                JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.5.2");j.addProperty("build",20);j.addProperty("subscriptionGrant",cap);
+                JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.6.0");j.addProperty("build",21);j.addProperty("subscriptionGrant",cap);
                 SiteDiagnostic site=latestSite;
                 j.addProperty("lastSiteFailure","pending".equals(cap)||site==null||site.config!=v||!site.owner.equals(LumiTrust.enc(LumiTrust.hash(token)))?"":site.problem.detail);
                 if(!"pending".equals(cap)){
@@ -347,6 +370,17 @@ public final class LumiSources implements Process {
         }
         item.add("subs",tracks);
     }
+    static JsonObject playbackHeaders(Map<String,String> source){
+        JsonObject headers=new JsonObject();if(source==null)return headers;
+        // Headers are limited to the playback target returned by SiteApi. The tvOS client still
+        // scopes Cookie to that target, strips it at cross-origin redirects, and never forwards auth.
+        for(Map.Entry<String,String> h:source.entrySet()){
+            String value=h.getValue();if(value==null||value.length()>2048||value.chars().anyMatch(Character::isISOControl))continue;
+            for(String key:new String[]{"User-Agent","Referer","Origin","Cookie","Accept","Accept-Language","X-Requested-With"}){
+                if(key.equalsIgnoreCase(h.getKey())&&!headers.has(key)){headers.addProperty(key,value);break;}
+            }
+        }return headers;
+    }
     private String query(Site site, Map<String,String> p) throws Exception {
         String key = site.getKey();
         String page = p.containsKey("pg") ? p.get("pg") : "1";
@@ -355,15 +389,7 @@ public final class LumiSources implements Process {
             JsonObject item = new JsonObject();
             item.addProperty("url", result.getRealUrl());
             item.addProperty("parse", result.needParse() ? 1 : 0);
-            JsonObject headers = new JsonObject();
-            if (result.getHeader() != null) for (Map.Entry<String,String> h : result.getHeader().entrySet()) {
-                for (String keyName : new String[]{"User-Agent","Referer","Origin","Cookie"}) {
-                    String value = h.getValue();
-                    if (keyName.equalsIgnoreCase(h.getKey()) && value != null && value.length() <= 2048
-                            && !value.contains("\r") && !value.contains("\n")) headers.addProperty(keyName, value);
-                }
-            }
-            item.add("header", headers);
+            item.add("header",playbackHeaders(result.getHeader()));
             item.add("danmaku",tree(result.getDanmaku()));
             // Older upstream Result models may have no subtitle property. Optional
             // data must never prevent delivery of the valid playback URL and headers.

@@ -18,7 +18,7 @@ public final class LumiBridgeActivity extends Activity {
     private Button btn(String s,Runnable r){Button b=new Button(this);b.setText(s);b.setAllCaps(false);b.setFocusable(true);b.setOnClickListener(v->r.run());box.addView(b);return b;}
     @Override public void onCreate(Bundle b){
         super.onCreate(b);ScrollView scroll=new ScrollView(this);box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setPadding(dp(48),dp(28),dp(48),dp(28));box.setBackgroundColor(Color.rgb(19,27,38));scroll.addView(box);setContentView(scroll);
-        title("LumiBridge · 电视解析节点",30);status=info();code=info();
+        title("LumiBridge · 电视解析节点 0.6.0 (21)",30);status=info();code=info();
         title("新设备配对时只核对一次设备指纹并确认订阅控制权限；之后由该设备自动选择订阅。第三方插件可能在本机运行。仅限可信设备及家庭网。",16);
         btn("开启 / 重启转接服务",()->{LumiTrust.prefs().edit().putBoolean("enabled",true).apply();LumiBridgeService.start(this);}).requestFocus();
         btn("刷新 6 位配对码（10 分钟有效）",()->{LumiTrust.refresh();refresh();});

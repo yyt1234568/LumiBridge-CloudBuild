@@ -73,7 +73,7 @@ public final class LumiDiagnostics {
     static JsonObject deviceContext(){
         JsonObject j=new JsonObject();long now=System.currentTimeMillis()/1000L;if(date(now))j.addProperty("deviceTime",now);
         int api=Build.VERSION.SDK_INT;if(api>=1&&api<=100)j.addProperty("api",api);
-        j.addProperty("build",20);return j;
+        j.addProperty("build",21);return j;
     }
     static Integer httpStatus(Throwable t){
         Set<Throwable> seen=Collections.newSetFromMap(new IdentityHashMap<Throwable,Boolean>());
@@ -219,6 +219,17 @@ public final class LumiDiagnostics {
     static synchronized LumiGiteePins.Context currentPinContext(){
         VodConfig config=VodConfig.get();Probe p=probes.get(config);
         return p==null?null:p.context(config,VodConfig.getUrl());
+    }
+    /**
+     * LiveConfig.parse(object), invoked only by current VodConfig for the shared
+     * subscription, must see the exact same explicitly selected fixed plugin.
+     * Independent live subscriptions call initLive(...,true) and never use this.
+     * A changed declaration, switched source or revoked grant keeps the raw value.
+     */
+    public static String sharedLiveJar(String raw){
+        LumiGiteePins.Context current=currentPinContext();
+        if(raw==null||current==null||!raw.equals(current.raw)||!LumiGiteePins.virtual(current.effective))return raw;
+        return LumiGiteePins.permitted(current.effective)?current.effective:raw;
     }
     static void describePin(JsonObject out,String token){
         String owner="granted".equals(LumiTrust.grant(token))?LumiTrust.traceOwner(token):null;

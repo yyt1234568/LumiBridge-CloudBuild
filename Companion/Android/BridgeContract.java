@@ -348,6 +348,8 @@ public final class BridgeContract{
         String virtual=LumiDiagnostics.began(VodConfig.get(),raw);
         expect(LumiGiteePins.virtual(virtual)&&!virtual.contains(raw)&&!virtual.contains(blob),"distinct random loader namespace");
         LumiGiteePins.Binding binding=LumiGiteePins.active(virtual);expect(binding!=null&&LumiGiteePins.still(binding),"approved exact binding active");
+        expect(virtual.equals(LumiDiagnostics.sharedLiveJar(raw)),"shared VOD/Live declaration uses the exact approved plugin");
+        expect((raw+"-other").equals(LumiDiagnostics.sharedLiveJar(raw+"-other")),"different independent live declaration not rewritten");
         File target=File.createTempFile("fixture-fixed-",".jar");
         try{
             LumiGiteeFallback.Transport body=(uri,max,time)->{
@@ -374,6 +376,7 @@ public final class BridgeContract{
             expect(!LumiGiteePins.permitted(virtual)&&!LumiGiteePins.verified(binding,target)
                 &&LumiGiteePins.fetch(binding,target,(u,m,t)->{throw new AssertionError("revoked pin network");})==LumiGiteeFallback.Result.PIN_REQUIRED,"revoked object/cache cannot be reused");
             expect(raw.equals(LumiDiagnostics.began(VodConfig.get(),raw)),"revoke restores original request, no implicit fallback");
+            expect(raw.equals(LumiDiagnostics.sharedLiveJar(raw)),"revoked pin not reused by shared live");
         }finally{
             target.delete();LumiTrust.revoke(owner);VodConfig.url=initial;LumiDiagnostics.began(VodConfig.get(),"");
         }
@@ -400,8 +403,12 @@ public final class BridgeContract{
         request(Method.POST,"/lumi/identity","{\"challenge\":\""+challenge+"\",\"endpoint\":\"10.0.0.2:1\"}");expect(status==400,"identity wrong endpoint");
         expect(request(Method.GET,path+"status","").get("siteCount").getAsInt()==1,"status and skip null site");
         JsonObject cfg=request(Method.GET,path+"config","");expect(cfg.has("lives")&&cfg.has("rules")&&cfg.has("parses"),"config fields");
-        JsonArray liveGroups=cfg.getAsJsonArray("lives").get(0).getAsJsonObject().getAsJsonArray("groups");expect(liveGroups.size()==1,"protected group not published");expect(liveGroups.get(0).getAsJsonObject().getAsJsonArray("channels").get(0).getAsJsonObject().getAsJsonArray("urls").size()==1,"inline playable channel");
+        JsonArray liveGroups=cfg.getAsJsonArray("lives").get(0).getAsJsonObject().getAsJsonArray("groups");expect(liveGroups.size()==1,"protected and local favorites groups not published");expect(liveGroups.get(0).getAsJsonObject().getAsJsonArray("channels").get(0).getAsJsonObject().getAsJsonArray("urls").size()==1,"inline playable channel");
         JsonObject row=cfg.getAsJsonArray("sites").get(0).getAsJsonObject();expect(row.get("type").getAsInt()==4,"type 3 -> 4");
+        expect(row.get("quickSearch").getAsInt()==0&&row.get("changeable").getAsInt()==0&&row.get("indexs").getAsInt()==1&&row.get("timeout").getAsInt()==13,"actual bridge site capabilities and millis to seconds");
+        JsonArray cats=row.getAsJsonArray("categories");
+        expect(cats.size()==2&&cats.get(0).getAsString().equals("电影")&&cats.get(1).getAsString().equals("电视剧"),"ordered site categories sanitized and duplicates removed");
+        expect(!row.has("ext")&&!row.has("header")&&!row.has("jar")&&!row.get("api").getAsString().contains("csp_"),"no original crawler metadata or credentials exposed");
         String site=path+row.get("api").getAsString().substring(2);
         LumiSources.SLOTS.acquire(5);
         try {
@@ -426,6 +433,12 @@ public final class BridgeContract{
         params.put("ext","bnVsbA");expect(request(Method.GET,site,"").get("filters").getAsInt()==0,"decoded null map");
         params.clear();params.put("play","fixture");JsonObject play=request(Method.GET,site,"");
         expect(play.get("url").getAsString().equals("http://"+host+"/proxy?file=safe"),"localhost media rewritten");expect(play.getAsJsonObject("header").get("User-Agent").getAsString().equals("Fixture"),"media header");
+        JsonObject mediaHeaders=play.getAsJsonObject("header");
+        expect(mediaHeaders.get("Referer").getAsString().equals("https://origin.invalid/video")&&mediaHeaders.get("Origin").getAsString().equals("https://origin.invalid")&&mediaHeaders.get("Cookie").getAsString().equals("media=fixture"),"existing vetted playback headers preserved");
+        expect(mediaHeaders.get("Accept").getAsString().equals("video/*")&&mediaHeaders.get("Accept-Language").getAsString().equals("zh-CN")&&mediaHeaders.get("X-Requested-With").getAsString().equals("Fixture"),"bridge does not strip non-sensitive playback headers");
+        expect(!mediaHeaders.has("Authorization")&&!mediaHeaders.has("X-Private"),"arbitrary auth headers not forwarded");
+        Map<String,String> injected=new LinkedHashMap<>();injected.put("Accept","video/*\r\nCookie: injected");injected.put("Accept-Language","fr");injected.put("accept-language","en");injected.put("User-Agent",String.join("",Collections.nCopies(2049,"a")));
+        JsonObject cleaned=LumiSources.playbackHeaders(injected);expect(cleaned.entrySet().size()==1&&cleaned.get("Accept-Language").getAsString().equals("fr"),"injected oversized duplicate header inputs fail safely");
         JsonObject subOut=new JsonObject();
         LumiSources.exportSubs(new JsonParser().parse("{\"subs\":[{},null,{\"url\":\"/cn.vtt\",\"name\":\"Chinese\",\"Cookie\":\"private\"}]}"),subOut);
         JsonArray tracks=subOut.getAsJsonArray("subs");

@@ -61,6 +61,17 @@ def prepare(root, check=False):
     private void lumiLoad(Config config) throws Throwable {{""")
     planned[vod]=v
 
+    # VodConfig tells the shared LiveConfig today using the original parsed object.
+    # Mirror an already-approved fixed global package only in that shared load, never
+    # in an independently selected live subscription.
+    live=file("app/src/main/java/com/fongmi/android/tv/api/config/LiveConfig.java")
+    lv=live.read_text()
+    anchor='private void initLive(Config config, JsonObject object, boolean loadPlugin) {\n        String spider = Json.safeString(object, "spider");'
+    lv=edit_once(lv,anchor,'private void initLive(Config config, JsonObject object, boolean loadPlugin) {\n        String originalSpider = Json.safeString(object, "spider");\n        String spider = loadPlugin ? originalSpider : '+PACKAGE+'.LumiDiagnostics.sharedLiveJar(originalSpider);')
+    liveSites='setLives(Json.safeListElement(object, "lives").stream().map(e -> Live.objectFrom(e, spider)).distinct().collect(Collectors.toCollection(ArrayList::new)));'
+    lv=edit_once(lv,liveSites,liveSites+'\n        if (!loadPlugin && !spider.equals(originalSpider)) getLives().forEach(item -> { if (originalSpider.equals(item.getJar())) item.setJar(spider); });')
+    planned[live]=lv
+
     # Existing source remains the authority; these wrappers only emit bounded metadata.
     jar=file("app/src/main/java/com/fongmi/android/tv/api/loader/JarLoader.java")
     j=jar.read_text()
