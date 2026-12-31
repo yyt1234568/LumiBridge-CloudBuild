@@ -17,8 +17,8 @@ import javax.crypto.spec.SecretKeySpec;
 final class LumiTrust {
     static final SecureRandom RNG = new SecureRandom();
     static final String DEV = "device.", ALLOW = "source.";
-    private static String code, pending;
-    private static long expires, proofWindow, pendingAt;
+    private static String code;
+    private static long expires, proofWindow;
     private static int mistakes, proofCalls;
     static SharedPreferences prefs(){return App.get().getSharedPreferences("lumi_bridge_050", Context.MODE_PRIVATE);}
     static String enc(byte[] b){return Base64.encodeToString(b,Base64.URL_SAFE|Base64.NO_WRAP|Base64.NO_PADDING);}
@@ -33,16 +33,21 @@ final class LumiTrust {
     }
     static synchronized Map<String,String> devices(){Map<String,String> out=new TreeMap<>();for(Map.Entry<String,?> e:prefs().getAll().entrySet())if(e.getKey().startsWith(DEV) && e.getValue() instanceof String)out.put(e.getKey().substring(DEV.length()),(String)e.getValue());return out;}
     static synchronized boolean auth(String t){if(t==null || !t.matches("[A-Za-z0-9_-]{32}"))return false;byte[] actual=hash(t);boolean match=false;for(String key:devices().keySet())match |= MessageDigest.isEqual(Base64.decode(key,Base64.URL_SAFE),actual);return match;}
-    static synchronized void revoke(String key){SharedPreferences.Editor e=prefs().edit();for(String k:devices().keySet())if(key==null||key.equals(k))e.remove(DEV+k);e.commit();pending=null;LumiSources.clearGrants();}
+    static synchronized void revoke(String key){SharedPreferences.Editor e=prefs().edit();for(String k:devices().keySet())if(key==null||key.equals(k))e.remove(DEV+k);e.commit();LumiSources.clearGrants();}
     static synchronized List<String> proofs(String challenge,String endpoint)throws Exception {
         long now=SystemClock.elapsedRealtime();if(now-proofWindow>=60000){proofWindow=now;proofCalls=0;}if(++proofCalls>300)return null;
         List<String> out=new ArrayList<>();for(String key:devices().keySet()){Mac m=Mac.getInstance("HmacSHA256");m.init(new SecretKeySpec(Base64.decode(key,Base64.URL_SAFE),"HmacSHA256"));out.add(enc(m.doFinal(("LumiBridge-identity-v1\n"+challenge+"\n"+endpoint).getBytes(StandardCharsets.US_ASCII))));}return out;
     }
     static synchronized String serviceName(){String id=prefs().getString("service","");if(id.isEmpty()){byte[] r=new byte[8];RNG.nextBytes(r);id="LumiBridge-"+enc(r);prefs().edit().putString("service",id).commit();}return id;}
-    static synchronized boolean allowed(String url,String current){if(url.equals(current)||prefs().getBoolean(ALLOW+enc(hash(url)),false))return true;pending=url;pendingAt=SystemClock.elapsedRealtime();return false;}
-    static synchronized String pending(){if(SystemClock.elapsedRealtime()-pendingAt>300000)pending=null;return pending;}
-    static synchronized boolean approve(String expected){if(expected==null||!expected.equals(pending()))return false;boolean ok=prefs().edit().putBoolean(ALLOW+enc(hash(expected)),true).commit();if(ok)pending=null;return ok;}
-    static synchronized void clearApprovals(){SharedPreferences.Editor e=prefs().edit();for(String key:prefs().getAll().keySet())if(key.startsWith(ALLOW))e.remove(key);e.commit();pending=null;}
+    static synchronized boolean trusted(String url,String current){
+        return url!=null&&(url.equals(current)||prefs().getBoolean(ALLOW+enc(hash(url)),false));
+    }
+    // Only reachable through the local Activity, never via a LAN route. Existing approved digests survive migration.
+    static synchronized boolean trustLocal(String url){
+        String exact=LumiSources.checkedURL(url);
+        return prefs().edit().putBoolean(ALLOW+enc(hash(exact)),true).commit();
+    }
+    static synchronized void clearApprovals(){SharedPreferences.Editor e=prefs().edit();for(String key:prefs().getAll().keySet())if(key.startsWith(ALLOW))e.remove(key);e.commit();}
     static String ipv4(String raw){
         if(raw==null||raw.isEmpty()||raw.length()>45)return "";
         byte[] b;

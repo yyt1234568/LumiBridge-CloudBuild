@@ -1,4 +1,4 @@
-# LumiBridge 0.5.0：安卓电视解析节点
+# LumiBridge 0.5.2（Build 15）：安卓电视解析节点
 
 本目录是 [LuckyWDGS/YingShiCang](https://github.com/LuckyWDGS/YingShiCang) 的 **独立 TV 安装包源码补丁**，不是原版 APK 自带的服务。包名 `com.lumi.bridge.tv`，Java 命名空间保持上游兼容。不会覆盖原影视仓，不需要 Google 服务、root 或实体 Apple TV。针对可安装兼容 Android APK 的 ARM 电视或电视盒子；电视品牌名称本身不代表其系统开放 APK 或一定允许后台运行。
 
@@ -6,13 +6,13 @@
 
 1. 安装下面构建得到的 leanback APK，遥控器打开 **LumiBridge**；屏上如无配对码，选择「刷新 6 位配对码」。只在可信家庭网使用，不要设置路由器公网端口映射。
 2. 映屿影视仓的「JAR 解析节点」选择发现的设备、输入配对码。发现不可用时，用安卓屏显示的私网 IPv4 和端口直接配对。配对码 10 分钟有效，成功后立即失效；错 5 次锁定，必须在安卓端刷新。不要发送配对码、令牌、配置地址或带签名的订阅链接给别人。
-3. 已配对 tvOS 客户端可切换 HTTP / HTTPS 订阅。**新地址第一次**会提示需授权：在安卓节点确认地址的协议、主机（含显式端口）和指纹，按「允许此订阅」，返回电视端重试。为避免泄露订阅凭据，详情中不显示 URL 路径和查询参数；HTTP 订阅明确标记「明文 HTTP」（未加密，可能被窃听或篡改），优先使用 HTTPS。未批准的来源绝不直接加载；已批准的相同完整 URL 或当前使用中的订阅无需再次确认。本功能运行第三方安卓插件，不提供代码沙箱；只批准你有权使用且信任的内容。不要以“一键测试”为由启用未知插件。
+3. 配对后 LumiBox 会自动发起同步；当前正在使用的地址及本机已登记的可信订阅均不需要重复点击。旧版已核准的地址摘要与已配对设备保留。可在安卓「管理可信订阅来源」提前登记多个完整的 HTTP/HTTPS 地址；输入不回显，确认只展示域名、协议、端口和指纹。首次出现的陌生来源不执行，以 403 `source_trust_required` 返回；不同查询串视为不同来源。本地登记不复用远程待审批队列。这个有意保留的限制是因为上游读取一个订阅即会运行它指定的 JAR（以及插件执行能力），**配对 bearer 并不签署或审查代码**。不要暴露到公网或不可信 Wi-Fi；优先 HTTPS。
 4. 服务状态页可撤销单台或全部设备、重启服务、打开系统后台设置；「停止服务并关闭开机启动」会保留配对但停止 LAN 入口。首次手动启动后才尝试开机/更新后自启。支持部分唤醒锁，默认关闭。若 Wi-Fi 漫游或 DHCP 换 IP，客户端应先验证身份再发送已有令牌。
 5. **TCL、创维、东芝等**：不同地区/批次有不同系统，只在设备实际开放安卓应用安装、LAN 连接、支持对应 ABI 时使用；在电视管家里按需要允许自启动、不限制电池、局域网/通知。**华为智慧屏 S6**：先确认具体机型/固件支持安卓 APK，原生鸿蒙或封闭系统不在已验证范围，可用单独的安卓盒子作为转接节点。无网、访客网络/AP 隔离会影响连接；不支持 mDNS 不影响手工地址。强制停止应用后一般需从桌面再开一次；不会规避厂家电源管理。
 
 ## 构建 / 验证
 
-核对上游版本：[`d46ad2509ac3e95d7458462de792a5d90bee2e02`](https://github.com/LuckyWDGS/YingShiCang/tree/d46ad2509ac3e95d7458462de792a5d90bee2e02)。先准备同一提交的**完整独立上游副本**（勿对日常使用的源码仓库运行）。仅更改注册、入口、组件声明与 `applicationId`；不改上游 ABI 包装策略，正常双 ARM 构建保留 armeabi-v7a、arm64-v8a，不要传测试专用的 `-PtestAbi`。
+核对上游版本：[`d46ad2509ac3e95d7458462de792a5d90bee2e02`](https://github.com/LuckyWDGS/YingShiCang/tree/d46ad2509ac3e95d7458462de792a5d90bee2e02)。先准备同一提交的**完整独立上游副本**（勿对日常使用的源码仓库运行）。额外在固定上游 `VodConfig.initSite` 的现有预热步骤旁挂接诊断（不改变上游错误处理/执行顺序），并更改注册、入口、组件声明与 `applicationId`；不改上游 ABI 包装策略，正常双 ARM 构建保留 armeabi-v7a、arm64-v8a，不要传测试专用的 `-PtestAbi`。
 
 ```sh
 python3 -B Companion/Android/prepare.py /path/to/YingShiCang --check
@@ -24,7 +24,7 @@ cd /path/to/YingShiCang
 ./gradlew :app:assembleLeanbackDebug --console=plain
 ```
 
-`verify_android.py` 使用真实 JDK17、Android API30 android.jar、NanoHTTPD 2.3.1 和 Gson 编译全部五个产品 Java 文件。其上游接口桩与真实 API 签名对齐，JVM 测试使用内存首选项、时钟/设备替身和离线数据；**不代表 APK 构建或真机测试**。依赖位置可用 `--jdk --android --nano --gson` 指定，或设 JAVA_HOME / ANDROID_JAR / NANOHTTPD_JAR / GSON_JAR；脚本不自动下载。APK 通常位于 `app/build/outputs/apk/leanback/debug/`。独立包、独立应用数据；正式分发仍需自有签名并按上游许可证提供源码。
+`verify_android.py` 使用真实 JDK17、Android API30 android.jar、NanoHTTPD 2.3.1 和 Gson 编译全部六个产品 Java 文件。其上游接口桩与真实 API 签名对齐，JVM 测试使用内存首选项、时钟/设备替身和离线数据；**不代表 APK 构建或真机测试**。依赖位置可用 `--jdk --android --nano --gson` 指定，或设 JAVA_HOME / ANDROID_JAR / NANOHTTPD_JAR / GSON_JAR；脚本不自动下载。APK 通常位于 `app/build/outputs/apk/leanback/debug/`。独立包、独立应用数据；正式分发仍需自有签名并按上游许可证提供源码。
 
 完整 APK 的要求以 [对应上游构建说明](https://github.com/LuckyWDGS/YingShiCang/blob/d46ad2509ac3e95d7458462de792a5d90bee2e02/docs/build.md) 为准：JDK21、Python3.10、platform android-37、build-tools 36、Gradle 9.9.3 / AGP 9.5.3、定制 Media3 1.11.1-ysc 本地 Maven 包及双 ARM 原生库、相应 NDK/CMake 和 Chaquopy。验证机已找到 JDK17、SDK30 和 Build Tools 30.0.1，未找到满足这次上游构建所需的完整上述组合，未生成 APK。未实测具体电视 OEM 的配对、mDNS、升级、自启、休眠保活或第三方插件兼容性。
 
@@ -36,11 +36,19 @@ HTTP、同一可信家庭私有 IPv4（10/8、172.16/12、192.168/16 或其 IPv4
 |---|---|
 | POST /lumi/pair | JSON `{code,deviceName}`，成功返回 `{ok,token,deviceName,serviceName}`。GET 只返回 POST 说明。 |
 | POST /lumi/identity | 不发 token，JSON `{challenge,endpoint}`。32 位小写十六进制 challenge；endpoint 为节点当下 IPv4:port。返回 `proofs`：对 ASCII `LumiBridge-identity-v1\n<challenge>\n<endpoint>` 作 HMAC-SHA256，密钥为私有 token UTF-8 的 SHA-256 原始 32 字节，结果 base64url 无填充。节点数≤16；客户端须验证后才允许变更地址。 |
-| GET /lumi/&lt;token&gt;/status | `{ok,online,deviceName,serviceName,siteCount,version}`，不返回订阅 URL。 |
-| POST /lumi/&lt;token&gt;/switch | JSON `{url}`。已授权来源经 SourceManager.save / activate 回调确认，等候最多 60 秒；200 返 `{ok,siteCount,config}`，409 approval_required / busy / load_failed，超时 408。GET 不修改。超时不是成功，客户端不要盲目重放。 |
+| GET /lumi/&lt;token&gt;/status | `{ok,online,deviceName,serviceName,siteCount,version,jarReady,jarState,lastSiteFailure}`，不返回订阅 URL。 |
+| POST /lumi/&lt;token&gt;/switch | JSON `{url}`。已授权来源经 SourceManager.save / activate 回调确认，等候最多 60 秒；200 返 `{ok,siteCount,config,jarReady,jarState,jarError?,detail?}`，未知来源 403 source_trust_required，并发/加载失败 409，超时 408。GET 不修改。超时不是成功，客户端不要盲目重放。 |
 | GET /lumi/&lt;token&gt;/config | 当前可见 Type 3 站点映射到同源相对 Type 4 API，加解析器、直播和声明性规则。不执行规则脚本。 |
 | GET /lumi/&lt;token&gt;/s-&lt;label&gt; | 按 key 调用真实 SiteApi 的主页、分类、搜索、详情、播放。安全处理缺省/ext = null，透传允许的 UA/Referer/Origin/Cookie 和弹幕。 |
 
 JSON 中包含回环 URL 的字段统一把本机 `127.0.0.1` / `localhost` 的端口前缀替换为运行中 Server 的 LAN 地址，保留路径及查询。独立包对外关闭上游原有管理/文件等未经本桥鉴权的 LAN 入口；可播放的上游 `/proxy` URL 须先在该已认证客户端的响应内被明确返回。临时许可绑定同一私网地址及原始路径/查询，十分钟到期，撤销设备时清空。涉及其他私有路由、插件自建监听端口、HLS 嵌套回环、长时间未使用后再 seek 等未做通用兼容。不向外开放任意转发。HTTP 不加密，局域网内有恶意设备时不能保护凭据；身份挑战也不替代 TLS。请勿跨不可信网络使用。
 
 实现按上游 GPL-3.0-only 提供，参见[上游许可证](https://github.com/LuckyWDGS/YingShiCang/blob/main/LICENSE.md)。
+
+
+### Build 15 安全诊断与实际边界
+
+- `jarReady` 不从站点数推断。对于配置主 JAR，按上游 `BaseLoader.loadedHash(jar)` 的实际加载摘要判断；站点列表可正常返回而预热失败。状态为 `ready`、`not_required`、`deferred`（每站按需）、`unverified`（无充分证据）或 `failed`（捕获到预热异常）。后续成功按需加载后重读 status 即反映新状态。未加载的按需站点不等于失败，也不等于已经可播。
+- `jar_download/jar_checksum/jar_invalid/jar_entry_init/plugin_native/plugin_class/plugin_tls/plugin_dns/plugin_timeout/plugin_init/plugin_failed` 均为固定阶段；缺少依据时不杜撰原因。detail 只含固定阶段、白名单异常类型及可选数值 HTTP 状态，不回传原异常内容。最近站点故障会显示在安卓节点和已配对 status；不会显示订阅 URL、查询、Cookie 或令牌。
+- 服务首次启动如无站点，沿用上游 `init().preferSaved().load` 恢复；SourceManager.save 在请求线程，activate 按上游 Sources 调度到 UI；仅新增准确的 IPv4 映射回环地址，不放行任意 IPv6 或其他 127/8。
+- JVM 合约覆盖使用的是本地替身和虚构地址，不执行未知插件、不等同实体 Android TV 或本次 Actions APK 已成功构建。

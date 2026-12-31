@@ -8,7 +8,7 @@ import os
 
 HERE = Path(__file__).resolve().parent
 PACKAGE = "com.fongmi.android.tv.server.process"
-NAMES = ["LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
+NAMES = ["LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
 
 def edit_once(text, old, new):
     if text.count(new) == 1: return text
@@ -36,6 +36,15 @@ def prepare(root, check=False):
     # unbounded body and origin/token guards precede any upstream configuration operations.
     n=edit_once(n,anchor,'if (url.startsWith("/lumi/")) return new '+PACKAGE+'.LumiSources().doResponse(session, url, java.util.Collections.emptyMap());\n        if (!'+PACKAGE+'.LumiSources.upstreamAllowed(session, url)) return error(Response.Status.FORBIDDEN, "Denied");\n        '+anchor)
     planned[nano]=n
+    # Observe exactly the production warmup exception before upstream intentionally swallows it.
+    vod=file("app/src/main/java/com/fongmi/android/tv/api/config/VodConfig.java")
+    v=vod.read_text()
+    begin='String spider = this.spider = Json.safeString(object, "spider");'
+    v=edit_once(v,begin,begin+'\n        '+PACKAGE+'.LumiDiagnostics.began(this, spider);')
+    caught='} catch (RuntimeException e) {\n            part("jar");'
+    v=edit_once(v,caught,caught+'\n            '+PACKAGE+'.LumiDiagnostics.failed(this, spider, e);')
+    planned[vod]=v
+
     m=manifest.read_text();permissions=['FOREGROUND_SERVICE','FOREGROUND_SERVICE_CONNECTED_DEVICE','CHANGE_WIFI_MULTICAST_STATE','RECEIVE_BOOT_COMPLETED','WAKE_LOCK','POST_NOTIFICATIONS']
     for p in permissions:
         if not re.search(r'<uses-permission\b[^>]*android:name="android\.permission\.'+p+r'"',m):
@@ -43,8 +52,8 @@ def prepare(root, check=False):
     if 'android:label="@string/app_name"' in m:
         m=edit_once(m,'android:label="@string/app_name"','android:label="LumiBridge"')
     elif not re.search(r'<application\b[^>]*android:label="LumiBridge"',m,re.S):raise ValueError("无法确认现有应用名称")
-    # Keep the app label when a library such as materialdesigncolors declares its own.
-    m = edit_once(m, 'tools:replace="android:allowBackup"', 'tools:replace="android:allowBackup,android:label"')
+    # Preserve the cloud repository's manifest-merge fix.
+    m=edit_once(m, 'tools:replace="android:allowBackup"', 'tools:replace="android:allowBackup,android:label"')
     block=f'''        <!-- LumiBridge 0.5 · runtime LAN pairing; no exported service. -->
         <activity android:name="{PACKAGE}.LumiBridgeActivity" android:exported="true" android:label="LumiBridge">
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /><category android:name="android.intent.category.LEANBACK_LAUNCHER" /></intent-filter>

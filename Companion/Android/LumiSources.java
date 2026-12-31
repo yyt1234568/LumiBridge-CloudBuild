@@ -2,6 +2,7 @@
 package com.fongmi.android.tv.server.process;
 import android.util.Base64;
 import android.os.SystemClock;
+import com.fongmi.android.tv.App;
 import com.fongmi.android.tv.api.SiteApi;
 import com.fongmi.android.tv.api.config.*;
 import com.fongmi.android.tv.bean.*;
@@ -24,7 +25,10 @@ import java.util.regex.*;
 
 public final class LumiSources implements Process {
     static final Gson JSON=new Gson();
-    static final Semaphore SLOTS=new Semaphore(5),SWITCH=new Semaphore(1);
+    static final Semaphore SLOTS = new Semaphore(5);
+    private static final Semaphore CONTROL = new Semaphore(3);
+    static final Semaphore SWITCH = new Semaphore(1);
+    static volatile String lastSiteFailure = "";
     static final Pattern LOOP=Pattern.compile("(?i)http://(?:127\\.0\\.0\\.1|localhost):[0-9]{1,5}/");
     private static final Map<String,Long> grants=new LinkedHashMap<>();
     static synchronized void clearGrants(){grants.clear();}
@@ -35,7 +39,7 @@ public final class LumiSources implements Process {
         catch(Exception ignored){}
     }
     public static synchronized boolean upstreamAllowed(IHTTPSession s,String path){
-        String raw=s.getRemoteIpAddress();if("127.0.0.1".equals(raw)||"::1".equals(raw)||"0:0:0:0:0:0:0:1".equals(raw))return true;
+        String raw=s.getRemoteIpAddress();if("127.0.0.1".equals(raw)||"::1".equals(raw)||"0:0:0:0:0:0:0:1".equals(raw)||"::ffff:127.0.0.1".equalsIgnoreCase(raw))return true;
         if(!LumiBridgeService.active||s.getMethod()!=NanoHTTPD.Method.GET||hasOrigin(s))return false;
         String peer=LumiTrust.ipv4(raw);if(peer.isEmpty())return false;
         String key=peer+" "+path+"?"+(s.getQueryParameterString()==null?"":s.getQueryParameterString());
@@ -107,21 +111,76 @@ public final class LumiSources implements Process {
                 +"\n批准后此地址的安卓插件可能在本机运行。请确认来源与电视端一致。";
     }
     static Response change(String url,String token)throws Exception{
-        if(!LumiTrust.allowed(url,VodConfig.getUrl()))return error(Status.CONFLICT,"approval_required");
+        if(!LumiTrust.trusted(url,VodConfig.getUrl()))return error(Status.FORBIDDEN,"source_trust_required");
         if(!SWITCH.tryAcquire())return error(Status.CONFLICT,"busy");
-        try{if(SourceManager.busy())return error(Status.CONFLICT,"busy");CompletableFuture<Boolean> result=new CompletableFuture<>();
-            SourceManager.activate(SourceManager.save(pendingHost(url),url),new Callback(){@Override public void success(){result.complete(true);}@Override public void error(){result.complete(false);}@Override public void error(String s){result.complete(false);}});
-            if(!result.get(60,TimeUnit.SECONDS))return error(Status.CONFLICT,"load_failed");
-            JsonObject out=new JsonObject();out.addProperty("siteCount",siteList(VodConfig.get()).size());out.addProperty("config","/lumi/"+token+"/config");return ok(out);
+        try{
+            if(SourceManager.busy()||restoreBusy())return error(Status.CONFLICT,"busy");
+            CompletableFuture<String> result=new CompletableFuture<>();
+            java.util.concurrent.atomic.AtomicReference<VodConfig> attempt=new java.util.concurrent.atomic.AtomicReference<>();
+            Config saved=SourceManager.save(pendingHost(url),url); // Database work stays on the request thread.
+            final long deadline=SystemClock.elapsedRealtime()+60000;
+            App.post(()->{
+                try{
+                    if(SystemClock.elapsedRealtime()>=deadline){result.complete("load_timeout");return;}
+                    if(!LumiBridgeService.active||!LumiTrust.auth(token)){result.complete("not_available");return;}
+                    if(!LumiTrust.trusted(url,VodConfig.getUrl())){result.complete("source_trust_required");return;}
+                    if(SourceManager.busy()||restoreBusy()){result.complete("busy");return;}
+                    SourceManager.activate(saved,new Callback(){
+                        @Override public void start(){attempt.set(VodConfig.get());}
+                        @Override public void success(){result.complete("ok");}
+                        @Override public void error(){result.complete("load_failed");}
+                        @Override public void error(String ignored){result.complete("load_failed");}
+                    });
+                }catch(RuntimeException | LinkageError failed){result.complete("load_failed");}
+            });
+            String outcome=result.get(60,TimeUnit.SECONDS);
+            if(!"ok".equals(outcome)){
+                if("load_failed".equals(outcome)&&attempt.get()!=null){
+                    JsonObject report=new JsonObject();LumiDiagnostics.describe(report,attempt.get());
+                    if("failed".equals(report.get("jarState").getAsString())){
+                        report.addProperty("ok",false);report.addProperty("error",report.get("jarError").getAsString());
+                        return reply(Status.CONFLICT,report.toString());
+                    }
+                }
+                return error("load_timeout".equals(outcome)?Status.REQUEST_TIMEOUT:
+                    ("not_available".equals(outcome)||"source_trust_required".equals(outcome))?Status.FORBIDDEN:Status.CONFLICT,outcome);
+            }
+            JsonObject out=new JsonObject();VodConfig active=VodConfig.get();out.addProperty("siteCount",siteList(active).size());
+            out.addProperty("config","/lumi/"+token+"/config"); LumiDiagnostics.describe(out,active);return ok(out);
         }catch(TimeoutException e){return error(Status.REQUEST_TIMEOUT,"load_timeout");}finally{SWITCH.release();}
+    }
+    private static volatile long restoreUntil;
+    static boolean restoreBusy(){return restoreUntil>SystemClock.elapsedRealtime();}
+    // Invoked from the service main thread just once per service lifetime. Upstream's own crash guard remains active.
+    static void restoreIfEmpty(){
+        VodConfig config=VodConfig.get();
+        if(!LumiBridgeService.active||SourceManager.busy()||SWITCH.availablePermits()==0||restoreBusy()
+                ||config==null||config.getSites()!=null&&!config.getSites().isEmpty())return;
+        restoreUntil=SystemClock.elapsedRealtime()+60000;
+        final long owner=restoreUntil;
+        try{config.init().preferSaved().load(new Callback(){
+            private void finish(){if(restoreUntil==owner)restoreUntil=0;}
+            @Override public void success(){finish();}
+            @Override public void error(){finish();}
+            @Override public void error(String ignored){finish();}
+        });}catch(RuntimeException | LinkageError unavailable){if(restoreUntil==owner)restoreUntil=0;}
     }
     @Override public Response doResponse(IHTTPSession s,String path,Map<String,String> files){
         String peer=LumiTrust.ipv4(s.getRemoteIpAddress()),lan=lan();
         if(!LumiBridgeService.active||peer.isEmpty()||hasOrigin(s)||lan.isEmpty()||!lan.substring(7).equalsIgnoreCase(header(s,"host")))return error(Status.FORBIDDEN,"not_available");
-        final boolean acquired;
-        try{acquired=SLOTS.tryAcquire(5,TimeUnit.SECONDS);}catch(InterruptedException e){Thread.currentThread().interrupt();return error(Status.SERVICE_UNAVAILABLE,"interrupted");}
-        if(!acquired)return error(Status.SERVICE_UNAVAILABLE,"busy");
-        try{String[] parts=path.split("/",-1);boolean get=s.getMethod()==NanoHTTPD.Method.GET,post=s.getMethod()==NanoHTTPD.Method.POST;
+        String[] parts = path.split("/", -1);
+        // A slow plugin must leave room for an identity check, status poll or pairing.
+        boolean siteCall = parts.length == 4 && parts[3].startsWith("s-");
+        Semaphore permits = siteCall ? SLOTS : CONTROL;
+        try {
+            if (!permits.tryAcquire(siteCall ? 5 : 1, TimeUnit.SECONDS)) {
+                return error(Status.SERVICE_UNAVAILABLE, "busy");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return error(Status.SERVICE_UNAVAILABLE, "interrupted");
+        }
+        try{boolean get=s.getMethod()==NanoHTTPD.Method.GET,post=s.getMethod()==NanoHTTPD.Method.POST;
             if(parts.length==3&&parts[2].equals("pair")){
                 if(get){JsonObject j=new JsonObject();j.addProperty("method","POST");return ok(j);}if(!post)return error(Status.METHOD_NOT_ALLOWED,"method");
                 JsonObject p=body(s);String name=text(field(p,"deviceName"),80),t=LumiTrust.pair(field(p,"code"),name);if(t==null)return error(Status.FORBIDDEN,"pair_failed");
@@ -136,11 +195,55 @@ public final class LumiSources implements Process {
             String route=parts[3];VodConfig v=VodConfig.get();
             if(route.equals("switch")){if(get){JsonObject j=new JsonObject();j.addProperty("method","POST");return ok(j);}if(!post)return error(Status.METHOD_NOT_ALLOWED,"method");return change(checkedURL(field(body(s),"url")),parts[2]);}
             if(!get)return error(Status.METHOD_NOT_ALLOWED,"method");
-            if(route.equals("status")){JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.5.0");return ok(j);}
-            if(route.equals("config")){JsonObject j=new JsonObject();j.add("sites",siteList(v));j.add("parses",parses(v));j.add("rules",rules(v));LiveConfig l=LiveConfig.get();j.add("lives",lives(l));return reply(Status.OK,rewrite(j,lan,peer).toString());}
-            if(v!=null&&v.getSites()!=null)for(Site site:v.getSites())if(visible(site)&&route.equals("s-"+label(site.getKey())))return reply(Status.OK,rewrite(new JsonParser().parse(query(site,s.getParms())),lan,peer).toString());
+            if(route.equals("status")){JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.5.2");j.addProperty("lastSiteFailure",lastSiteFailure);LumiDiagnostics.describe(j,v);return ok(j);}
+            if(route.equals("config")){JsonObject j=new JsonObject();String current=VodConfig.getUrl(); if(current!=null&&!current.isEmpty())j.addProperty("sourceId",LumiTrust.enc(LumiTrust.hash(current)));j.add("sites",siteList(v));j.add("parses",parses(v));j.add("rules",rules(v));LiveConfig l=LiveConfig.get();j.add("lives",lives(l));return reply(Status.OK,rewrite(j,lan,peer).toString());}
+            if (v != null && v.getSites() != null) {
+                for (Site site : v.getSites()) {
+                    if (visible(site) && route.equals("s-" + label(site.getKey()))) {
+                        return siteResponse(v,site, s.getParms(), lan, peer);
+                    }
+                }
+            }
             return error(Status.NOT_FOUND,"not_found");
-        }catch(IllegalArgumentException|IllegalStateException|JsonParseException e){return error(Status.BAD_REQUEST,"invalid_request");}catch(InterruptedException e){Thread.currentThread().interrupt();return error(Status.SERVICE_UNAVAILABLE,"interrupted");}catch(Exception e){return error(Status.INTERNAL_ERROR,"unavailable");}finally{SLOTS.release();}
+        }catch(IllegalArgumentException|IllegalStateException|JsonParseException e){return error(Status.BAD_REQUEST,"invalid_request");}catch(InterruptedException e){Thread.currentThread().interrupt();return error(Status.SERVICE_UNAVAILABLE,"interrupted");}catch(Exception e){return error(Status.INTERNAL_ERROR,"unavailable");}finally{permits.release();}
+    }
+    private Response siteResponse(VodConfig owner, Site site, Map<String, String> params, String lan, String peer)
+            throws InterruptedException {
+        try {
+            JsonElement result = new JsonParser().parse(query(site, params));
+            return reply(Status.OK, rewrite(result, lan, peer).toString());
+        } catch (InvalidFilters invalid) {
+            return error(Status.BAD_REQUEST, "invalid_filters");
+        } catch (InterruptedException interrupted) {
+            throw interrupted;
+        } catch (Exception | LinkageError failure) {
+            LumiDiagnostics.Problem f=LumiDiagnostics.failure(failure);
+            if(VodConfig.get()==owner)lastSiteFailure=f.detail;
+            JsonObject reply=new JsonObject();reply.addProperty("ok",false);reply.addProperty("error",f.code);
+            reply.addProperty("detail",f.detail);return reply(Status.INTERNAL_ERROR,reply.toString());
+        }
+    }
+    static String pluginError(Throwable failure){return LumiDiagnostics.failure(failure).code;}
+    private static final class InvalidFilters extends IllegalArgumentException {}
+    static void exportSubs(JsonElement raw,JsonObject item){
+        if(raw==null||!raw.isJsonObject())return;
+        JsonElement src=raw.getAsJsonObject().get("subs");
+        if(src==null||!src.isJsonArray())return;
+        JsonArray tracks=new JsonArray();int scanned=0;
+        for(JsonElement tr:src.getAsJsonArray()){
+            if(++scanned>128||tracks.size()>=96)break;
+            if(tr==null||!tr.isJsonObject())continue;
+            JsonObject row=tr.getAsJsonObject();JsonElement url=row.get("url");
+            if(url==null||!url.isJsonPrimitive()||!url.getAsJsonPrimitive().isString())continue;
+            String target=url.getAsString();if(target.isEmpty()||target.length()>8192)continue;
+            JsonObject clean=new JsonObject();clean.addProperty("url",target);
+            for(String k:new String[]{"name","label","lang","format"}){
+                JsonElement field=row.get(k);if(field==null||!field.isJsonPrimitive()||!field.getAsJsonPrimitive().isString())continue;
+                String v=field.getAsString();if(!v.isEmpty()&&v.length()<=128)clean.addProperty(k,v);
+            }
+            tracks.add(clean);
+        }
+        item.add("subs",tracks);
     }
     private String query(Site site, Map<String,String> p) throws Exception {
         String key = site.getKey();
@@ -160,6 +263,9 @@ public final class LumiSources implements Process {
             }
             item.add("header", headers);
             item.add("danmaku",tree(result.getDanmaku()));
+            // Older upstream Result models may have no subtitle property. Optional
+            // data must never prevent delivery of the valid playback URL and headers.
+            try{exportSubs(tree(result),item);}catch(RuntimeException ignored){}
             return item.toString();
         }
         if (p.containsKey("ids")) return SiteApi.detailContent(key,p.get("ids")).toString();
@@ -171,9 +277,13 @@ public final class LumiSources implements Process {
             HashMap<String,String> filters = new HashMap<>();
             String ext = p.get("ext");
             if (ext != null && !ext.trim().isEmpty()) {
-                String data = new String(Base64.decode(ext.trim(), Base64.URL_SAFE), StandardCharsets.UTF_8);
-                HashMap<String,String> parsed = JSON.fromJson(data,new TypeToken<HashMap<String,String>>(){}.getType());
-                if (parsed != null) filters = parsed;
+                try {
+                    String data = new String(Base64.decode(ext.trim(), Base64.URL_SAFE), StandardCharsets.UTF_8);
+                    HashMap<String,String> parsed = JSON.fromJson(data,new TypeToken<HashMap<String,String>>(){}.getType());
+                    if (parsed != null) filters = parsed;
+                } catch (IllegalArgumentException | JsonParseException malformed) {
+                    throw new InvalidFilters();
+                }
             }
             return SiteApi.categoryContent(key,p.get("t"),page,true,filters).toString();
         }

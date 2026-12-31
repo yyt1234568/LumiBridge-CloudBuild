@@ -12,6 +12,7 @@ public class LumiBridgeService extends Service {
     private static final String CHANNEL="lumi_bridge_lan";
     static volatile boolean active;
     static volatile String advertisedName="", state="未启动";
+    private boolean startupChecked;
     private HandlerThread worker; private Handler queue;
     private PowerManager.WakeLock lock; private NsdManager nsd;
     private NsdManager.RegistrationListener listener; private String lastAddress="";
@@ -27,7 +28,7 @@ public class LumiBridgeService extends Service {
             Notification n=b.setContentTitle("LumiBridge 正在运行").setContentText("已配对的电视可以使用局域网转接").setSmallIcon(android.R.drawable.stat_notify_sync).setOngoing(true).setContentIntent(open).build();
             if(Build.VERSION.SDK_INT>=34)startForeground(5205,n,android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);else startForeground(5205,n);
         }catch(RuntimeException blocked){state="前台服务受限，请检查系统设置后重试";stopSelf();return START_NOT_STICKY;}
-        active=true;queue.removeCallbacks(health);queue.post(health);return START_STICKY;
+        active=true;if(!startupChecked){startupChecked=true;LumiSources.restoreIfEmpty();}queue.removeCallbacks(health);queue.post(health);return START_STICKY;
     }
     private final Runnable health=new Runnable(){public void run(){if(!active)return;try{
         Server.get().ensureRunning();String lan=LumiSources.lan();if(!lan.equals(lastAddress)||listener==null){unregister();lastAddress=lan;if(!lan.isEmpty())register(lan);}
