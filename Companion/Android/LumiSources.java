@@ -48,7 +48,15 @@ public final class LumiSources implements Process {
     public boolean isRequest(IHTTPSession s,String p){return p.startsWith("/lumi/");}
     static boolean hasOrigin(IHTTPSession s){for(String key:s.getHeaders().keySet())if("origin".equalsIgnoreCase(key))return true;return false;}
     static String header(IHTTPSession s,String key){for(Map.Entry<String,String> v:s.getHeaders().entrySet())if(key.equalsIgnoreCase(v.getKey()))return v.getValue();return "";}
-    static Response reply(Status status,String body){Response r=NanoHTTPD.newFixedLengthResponse(status,"application/json; charset=utf-8",body);r.addHeader("Cache-Control","no-store");r.addHeader("Referrer-Policy","no-referrer");r.addHeader("X-Content-Type-Options","nosniff");return r;}
+    static Response reply(Status status,String body){
+        Response r=NanoHTTPD.newFixedLengthResponse(status,"application/json; charset=utf-8",body);
+        r.addHeader("Cache-Control","no-store");r.addHeader("Referrer-Policy","no-referrer");r.addHeader("X-Content-Type-Options","nosniff");
+        // Early rejection intentionally does not parse an untrusted POST body.
+        // Close the socket so NanoHTTPD never mistakes unread JSON bytes for the
+        // next keep-alive request (e.g. pending challenge -> identity polling).
+        if(status!=Status.OK)r.closeConnection(true);
+        return r;
+    }
     static Response error(Status status,String id){return reply(status,"{\"ok\":false,\"error\":\""+id+"\"}");}
     static Response ok(JsonObject j){j.addProperty("ok",true);return reply(Status.OK,j.toString());}
     static String lan(){String u=Server.get().getLanAddress();if(u==null||u.isEmpty())return "";try{URI v=URI.create(u);return "http".equals(v.getScheme())&&!LumiTrust.ipv4(v.getHost()).isEmpty()&&v.getPort()>0&&v.getPort()<=65535&&v.getRawUserInfo()==null?"http://"+v.getHost()+":"+v.getPort():"";}catch(Exception e){return "";}}
@@ -110,8 +118,9 @@ public final class LumiSources implements Process {
                 +"\n指纹："+LumiTrust.enc(LumiTrust.hash(url)).substring(0,12)
                 +"\n批准后此地址的安卓插件可能在本机运行。请确认来源与电视端一致。";
     }
-    static Response change(String url,String token)throws Exception{
-        if(!LumiTrust.trusted(url,VodConfig.getUrl()))return error(Status.FORBIDDEN,"source_trust_required");
+    static Response change(String url,String token,String signedKey)throws Exception{
+        if(signedKey==null?!"legacy".equals(LumiTrust.grant(token))||!LumiTrust.trusted(url,VodConfig.getUrl()):!LumiTrust.stillGranted(token,signedKey))
+            return error(Status.FORBIDDEN,signedKey==null?"source_trust_required":"subscription_grant_required");
         if(!SWITCH.tryAcquire())return error(Status.CONFLICT,"busy");
         try{
             if(SourceManager.busy()||restoreBusy())return error(Status.CONFLICT,"busy");
@@ -123,7 +132,8 @@ public final class LumiSources implements Process {
                 try{
                     if(SystemClock.elapsedRealtime()>=deadline){result.complete("load_timeout");return;}
                     if(!LumiBridgeService.active||!LumiTrust.auth(token)){result.complete("not_available");return;}
-                    if(!LumiTrust.trusted(url,VodConfig.getUrl())){result.complete("source_trust_required");return;}
+                    if(signedKey!=null&&!LumiTrust.stillGranted(token,signedKey)){result.complete("subscription_grant_required");return;}
+                    if(signedKey==null&&(!"legacy".equals(LumiTrust.grant(token))||!LumiTrust.trusted(url,VodConfig.getUrl()))){result.complete("source_trust_required");return;}
                     if(SourceManager.busy()||restoreBusy()){result.complete("busy");return;}
                     SourceManager.activate(saved,new Callback(){
                         @Override public void start(){attempt.set(VodConfig.get());}
@@ -143,7 +153,7 @@ public final class LumiSources implements Process {
                     }
                 }
                 return error("load_timeout".equals(outcome)?Status.REQUEST_TIMEOUT:
-                    ("not_available".equals(outcome)||"source_trust_required".equals(outcome))?Status.FORBIDDEN:Status.CONFLICT,outcome);
+                    ("not_available".equals(outcome)||"source_trust_required".equals(outcome)||"subscription_grant_required".equals(outcome))?Status.FORBIDDEN:Status.CONFLICT,outcome);
             }
             JsonObject out=new JsonObject();VodConfig active=VodConfig.get();out.addProperty("siteCount",siteList(active).size());
             out.addProperty("config","/lumi/"+token+"/config"); LumiDiagnostics.describe(out,active);return ok(out);
@@ -183,8 +193,14 @@ public final class LumiSources implements Process {
         try{boolean get=s.getMethod()==NanoHTTPD.Method.GET,post=s.getMethod()==NanoHTTPD.Method.POST;
             if(parts.length==3&&parts[2].equals("pair")){
                 if(get){JsonObject j=new JsonObject();j.addProperty("method","POST");return ok(j);}if(!post)return error(Status.METHOD_NOT_ALLOWED,"method");
-                JsonObject p=body(s);String name=text(field(p,"deviceName"),80),t=LumiTrust.pair(field(p,"code"),name);if(t==null)return error(Status.FORBIDDEN,"pair_failed");
-                JsonObject j=new JsonObject();j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("token",t);return ok(j);
+                JsonObject p=body(s);String name=text(field(p,"deviceName"),80);
+                boolean v2=p.has("publicKey")||p.has("proof");
+                String t=v2?LumiTrust.pair(field(p,"code"),name,field(p,"publicKey"),field(p,"proof")):LumiTrust.pair(field(p,"code"),name);
+                if(t==null)return error(Status.FORBIDDEN,"pair_failed");
+                JsonObject j=new JsonObject();j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("token",t);
+                j.addProperty("subscriptionGrant",LumiTrust.grant(t));
+                if(v2)j.addProperty("fingerprint",LumiTrust.fingerprint(t));
+                return ok(j);
             }
             if(parts.length==3&&parts[2].equals("identity")){
                 if(!post)return error(Status.METHOD_NOT_ALLOWED,"method");JsonObject p=body(s);String c=field(p,"challenge"),ep=field(p,"endpoint");
@@ -192,10 +208,35 @@ public final class LumiSources implements Process {
                 List<String> proofs=LumiTrust.proofs(c,ep);if(proofs==null)return error(Status.TOO_MANY_REQUESTS,"busy");JsonObject j=new JsonObject();j.add("proofs",JSON.toJsonTree(proofs));return ok(j);
             }
             if(parts.length!=4||!LumiTrust.auth(parts[2]))return error(Status.NOT_FOUND,"not_found");
-            String route=parts[3];VodConfig v=VodConfig.get();
-            if(route.equals("switch")){if(get){JsonObject j=new JsonObject();j.addProperty("method","POST");return ok(j);}if(!post)return error(Status.METHOD_NOT_ALLOWED,"method");return change(checkedURL(field(body(s),"url")),parts[2]);}
+            String route=parts[3],token=parts[2],cap=LumiTrust.grant(token);VodConfig v=VodConfig.get();
+            if("missing".equals(cap))return error(Status.NOT_FOUND,"not_found");
+            // A v2 pairing code alone is insufficient even to fetch or invoke a plugin route.
+            if("pending".equals(cap)&&!"status".equals(route))return error(Status.FORBIDDEN,"subscription_grant_required");
+            if(route.equals("switchChallenge")){
+                if(!post)return error(Status.METHOD_NOT_ALLOWED,"method");
+                if(!"granted".equals(cap))return error(Status.FORBIDDEN,"subscription_grant_required");
+                if(body(s).entrySet().size()!=0)return error(Status.BAD_REQUEST,"invalid_request");
+                String nonce=LumiTrust.challenge(token);if(nonce==null)return error(Status.TOO_MANY_REQUESTS,"busy");
+                JsonObject out=new JsonObject();out.addProperty("nonce",nonce);out.addProperty("ttlSeconds",LumiTrust.CHALLENGE_TTL/1000);return ok(out);
+            }
+            if(route.equals("switch")){
+                if(get){JsonObject j=new JsonObject();j.addProperty("method","POST");return ok(j);}
+                if(!post)return error(Status.METHOD_NOT_ALLOWED,"method");
+                JsonObject input=body(s);String url=checkedURL(field(input,"url"));String acceptedKey=null;
+                if("granted".equals(cap)){
+                    if(!input.has("signature")||!input.has("nonce"))return error(Status.FORBIDDEN,"switch_signature_invalid");
+                    acceptedKey=LumiTrust.signedSwitch(token,field(input,"nonce"),url,field(input,"signature"));
+                    if(acceptedKey==null)return error(Status.FORBIDDEN,"switch_signature_invalid");
+                }else if(input.has("signature")||input.has("nonce"))return error(Status.FORBIDDEN,"subscription_grant_required");
+                return change(url,token,acceptedKey);
+            }
             if(!get)return error(Status.METHOD_NOT_ALLOWED,"method");
-            if(route.equals("status")){JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.5.2");j.addProperty("lastSiteFailure",lastSiteFailure);LumiDiagnostics.describe(j,v);return ok(j);}
+            if(route.equals("status")){
+                JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.5.2");j.addProperty("build",16);j.addProperty("subscriptionGrant",cap);
+                j.addProperty("lastSiteFailure","pending".equals(cap)?"":lastSiteFailure);
+                if(!"pending".equals(cap))LumiDiagnostics.describe(j,v);
+                return ok(j);
+            }
             if(route.equals("config")){JsonObject j=new JsonObject();String current=VodConfig.getUrl(); if(current!=null&&!current.isEmpty())j.addProperty("sourceId",LumiTrust.enc(LumiTrust.hash(current)));j.add("sites",siteList(v));j.add("parses",parses(v));j.add("rules",rules(v));LiveConfig l=LiveConfig.get();j.add("lives",lives(l));return reply(Status.OK,rewrite(j,lan,peer).toString());}
             if (v != null && v.getSites() != null) {
                 for (Site site : v.getSites()) {

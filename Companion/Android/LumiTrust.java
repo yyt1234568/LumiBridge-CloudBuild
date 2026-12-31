@@ -17,6 +17,12 @@ import javax.crypto.spec.SecretKeySpec;
 final class LumiTrust {
     static final SecureRandom RNG = new SecureRandom();
     static final String DEV = "device.", ALLOW = "source.";
+    private static final String PUB="deviceKey.", GRANT="deviceGrant.";
+    private static final Map<String,Long> pending=new HashMap<>();
+    private static final Map<String,Map<String,Long>> challenges=new HashMap<>();
+    private static final Map<String,ArrayDeque<Long>> challengeCalls=new HashMap<>();
+    static final long PAIR_TTL=600000, CHALLENGE_TTL=60000;
+
     private static String code;
     private static long expires, proofWindow;
     private static int mistakes, proofCalls;
@@ -25,15 +31,98 @@ final class LumiTrust {
     static byte[] hash(String x){try{return MessageDigest.getInstance("SHA-256").digest(x.getBytes(StandardCharsets.UTF_8));}catch(java.security.GeneralSecurityException e){throw new IllegalStateException(e);}}
     static synchronized void refresh(){code=String.format(Locale.ROOT,"%06d",RNG.nextInt(1000000));mistakes=0;expires=SystemClock.elapsedRealtime()+600000;}
     static synchronized String display(){return code!=null && SystemClock.elapsedRealtime()<expires && mistakes<5?code:"已失效，请刷新";}
-    static synchronized String pair(String input,String name){
+    static synchronized String pair(String input,String name){return pair(input,name,null,null);}
+    static synchronized String pair(String input,String name,String key,String proof){
         if(code==null || mistakes>=5 || SystemClock.elapsedRealtime()>=expires || devices().size()>=16)return null;
         if(input==null || !MessageDigest.isEqual(code.getBytes(StandardCharsets.US_ASCII),input.getBytes(StandardCharsets.UTF_8))){mistakes++;return null;}
-        byte[] r=new byte[24]; RNG.nextBytes(r);String t=enc(r);if(!prefs().edit().putString(DEV+enc(hash(t)),name).commit())return null;
+        // Perform the expensive elliptic-curve verification only after the correct finite-attempt code.
+        boolean v2=key!=null||proof!=null;
+        if(v2&&(!LumiSignatures.verifies(key,"LumiBridge-pair-v2\n"+input+"\n"+name+"\n"+key,proof)
+                ||name.indexOf('\n')>=0||name.indexOf('\r')>=0)){mistakes++;return null;}
+        byte[] r=new byte[24];RNG.nextBytes(r);String t=enc(r),id=enc(hash(t));
+        SharedPreferences.Editor e=prefs().edit().putString(DEV+id,name);
+        if(v2)e.putString(PUB+id,key).putBoolean(GRANT+id,false);
+        if(!e.commit())return null;
+        if(v2)pending.put(id,SystemClock.elapsedRealtime()+PAIR_TTL);
         code=null; return t;
     }
-    static synchronized Map<String,String> devices(){Map<String,String> out=new TreeMap<>();for(Map.Entry<String,?> e:prefs().getAll().entrySet())if(e.getKey().startsWith(DEV) && e.getValue() instanceof String)out.put(e.getKey().substring(DEV.length()),(String)e.getValue());return out;}
-    static synchronized boolean auth(String t){if(t==null || !t.matches("[A-Za-z0-9_-]{32}"))return false;byte[] actual=hash(t);boolean match=false;for(String key:devices().keySet())match |= MessageDigest.isEqual(Base64.decode(key,Base64.URL_SAFE),actual);return match;}
-    static synchronized void revoke(String key){SharedPreferences.Editor e=prefs().edit();for(String k:devices().keySet())if(key==null||key.equals(k))e.remove(DEV+k);e.commit();LumiSources.clearGrants();}
+    /** Pending entries do not survive process restart and can never be silently downgraded to legacy. */
+    private static Map<String,String> validDevices(){
+        Map<String,String> out=new TreeMap<>();SharedPreferences p=prefs();
+        SharedPreferences.Editor e=null;
+        long now=SystemClock.elapsedRealtime();
+        for(Map.Entry<String,?> entry:p.getAll().entrySet()){
+            if(!entry.getKey().startsWith(DEV)||!(entry.getValue() instanceof String))continue;
+            String id=entry.getKey().substring(DEV.length());
+            if(p.contains(PUB+id)&&!p.getBoolean(GRANT+id,false)
+                    && pending.getOrDefault(id,0L)<=now){
+                if(e==null)e=p.edit(); e.remove(DEV+id).remove(PUB+id).remove(GRANT+id);
+                pending.remove(id);challenges.remove(id);challengeCalls.remove(id);
+            }else out.put(id,(String)entry.getValue());
+        }
+        if(e!=null)e.commit();
+        return out;
+    }
+    static synchronized Map<String,String> devices(){return validDevices();}
+    private static String deviceId(String t){
+        if(t==null||!t.matches("[A-Za-z0-9_-]{32}"))return null;
+        byte[] actual=hash(t);String match=null;
+        for(String key:validDevices().keySet())if(MessageDigest.isEqual(Base64.decode(key,Base64.URL_SAFE),actual))match=key;
+        return match;
+    }
+    static synchronized boolean auth(String t){return deviceId(t)!=null;}
+    private static String grantForId(String id){
+        if(id==null)return "missing";
+        if(!prefs().contains(PUB+id))return "legacy";
+        return prefs().getBoolean(GRANT+id,false)?"granted":"pending";
+    }
+    static synchronized String grant(String token){return grantForId(deviceId(token));}
+    static synchronized String localGrant(String id){return validDevices().containsKey(id)?grantForId(id):"missing";}
+    static synchronized String keyFor(String id){return prefs().getString(PUB+id,"");}
+    static synchronized String fingerprint(String token){String id=deviceId(token);return id==null||!prefs().contains(PUB+id)?"":LumiSignatures.fingerprint(keyFor(id));}
+    // Only called by the Android screen after the person compared the fingerprint with the client.
+    static synchronized boolean grantLocal(String id,String displayedKey){
+        if(!"pending".equals(localGrant(id))||!keyFor(id).equals(displayedKey))return false;
+        boolean ok=prefs().edit().putBoolean(GRANT+id,true).commit();
+        if(ok)pending.remove(id);
+        return ok;
+    }
+    static synchronized void revoke(String key){
+        SharedPreferences.Editor e=prefs().edit();for(String k:validDevices().keySet())if(key==null||key.equals(k)){
+            e.remove(DEV+k).remove(PUB+k).remove(GRANT+k);pending.remove(k);challenges.remove(k);challengeCalls.remove(k);
+        }
+        e.commit();LumiSources.clearGrants();
+    }
+    static synchronized String challenge(String t){
+        String id=deviceId(t);if(!"granted".equals(grantForId(id)))return null;
+        long now=SystemClock.elapsedRealtime();
+        ArrayDeque<Long> calls=challengeCalls.computeIfAbsent(id,k->new ArrayDeque<>());
+        while(!calls.isEmpty()&&calls.peekFirst()<=now-60000)calls.removeFirst();
+        if(calls.size()>=24)return null;
+        calls.addLast(now);
+        Map<String,Long> issued=challenges.computeIfAbsent(id,k->new LinkedHashMap<>());
+        issued.values().removeIf(expiration->expiration<=now);
+        if(issued.size()>=8)return null;
+        byte[] bytes=new byte[16];RNG.nextBytes(bytes);String nonce=LumiSignatures.hex(bytes);issued.put(nonce,now+CHALLENGE_TTL);
+        return nonce;
+    }
+    /** Authorization applies only to the exact signed switch. A failed proof cannot consume a legitimate nonce. */
+    static synchronized String signedSwitch(String t,String nonce,String url,String signature){
+        String id=deviceId(t);
+        if(!"granted".equals(grantForId(id))||nonce==null||!nonce.matches("[0-9a-f]{32}"))return null;
+        Map<String,Long> issued=challenges.get(id);
+        if(issued==null)return null;
+        Long expiresAt=issued.get(nonce);
+        if(expiresAt==null||expiresAt<=SystemClock.elapsedRealtime()){issued.remove(nonce);return null;}
+        String key=keyFor(id);
+        String message="LumiBridge-switch-v2\n"+id+"\n"+nonce+"\n"+enc(hash(url));
+        if(!LumiSignatures.verifies(key,message,signature))return null;
+        issued.remove(nonce);return key;
+    }
+    static synchronized boolean stillGranted(String token,String acceptedKey){
+        String id=deviceId(token);
+        return "granted".equals(grantForId(id))&&keyFor(id).equals(acceptedKey);
+    }
     static synchronized List<String> proofs(String challenge,String endpoint)throws Exception {
         long now=SystemClock.elapsedRealtime();if(now-proofWindow>=60000){proofWindow=now;proofCalls=0;}if(++proofCalls>300)return null;
         List<String> out=new ArrayList<>();for(String key:devices().keySet()){Mac m=Mac.getInstance("HmacSHA256");m.init(new SecretKeySpec(Base64.decode(key,Base64.URL_SAFE),"HmacSHA256"));out.add(enc(m.doFinal(("LumiBridge-identity-v1\n"+challenge+"\n"+endpoint).getBytes(StandardCharsets.US_ASCII))));}return out;

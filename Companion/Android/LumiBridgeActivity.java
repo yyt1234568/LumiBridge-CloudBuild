@@ -11,7 +11,7 @@ import com.fongmi.android.tv.api.config.VodConfig;
 import java.util.*;
 /** Separate Leanback launcher; no touchscreen or Google services required. */
 public final class LumiBridgeActivity extends Activity {
-    private final Handler ui=new Handler(Looper.getMainLooper());private TextView status,code;private LinearLayout box;
+    private final Handler ui=new Handler(Looper.getMainLooper());private TextView status,code;private Button approveDevice;private LinearLayout box;
     private int dp(int n){return Math.round(getResources().getDisplayMetrics().density*n);}
     private void title(String s,int sp){TextView t=new TextView(this);t.setText(s);t.setTextSize(sp);t.setTextColor(Color.WHITE);box.addView(t);}
     private TextView info(){TextView v=new TextView(this);v.setTextSize(21);v.setTextColor(Color.WHITE);box.addView(v);return v;}
@@ -19,11 +19,12 @@ public final class LumiBridgeActivity extends Activity {
     @Override public void onCreate(Bundle b){
         super.onCreate(b);ScrollView scroll=new ScrollView(this);box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setPadding(dp(48),dp(28),dp(48),dp(28));box.setBackgroundColor(Color.rgb(19,27,38));scroll.addView(box);setContentView(scroll);
         title("LumiBridge · 电视解析节点",30);status=info();code=info();
-        title("配对设备可在可信订阅之间自动切换。仅在可信家庭局域网显示配对码，陌生插件可能在本机执行。",16);
+        title("新设备配对时只核对一次设备指纹并确认订阅控制权限；之后由该设备自动选择订阅。第三方插件可能在本机运行。仅限可信设备及家庭网。",16);
         btn("开启 / 重启转接服务",()->{LumiTrust.prefs().edit().putBoolean("enabled",true).apply();LumiBridgeService.start(this);}).requestFocus();
         btn("刷新 6 位配对码（10 分钟有效）",()->{LumiTrust.refresh();refresh();});
-        btn("管理可信订阅来源",this::manageSources);
-        btn("管理 / 撤销已配对设备",()->{Map<String,String> devices=LumiTrust.devices();String[] ids=devices.keySet().toArray(new String[0]),names=new String[ids.length];for(int x=0;x<ids.length;x++)names[x]=devices.get(ids[x])+" · "+ids[x].substring(0,6);
+        approveDevice=btn("确认新配对设备的订阅控制权限",this::approveDevice);
+        btn("管理旧版设备的可信订阅来源",this::manageSources);
+        btn("管理 / 撤销已配对设备",()->{Map<String,String> devices=LumiTrust.devices();String[] ids=devices.keySet().toArray(new String[0]),names=new String[ids.length];for(int x=0;x<ids.length;x++)names[x]=devices.get(ids[x])+" · "+grantLabel(ids[x]);
             if(names.length==0){Toast.makeText(this,"尚无配对设备",Toast.LENGTH_SHORT).show();return;}
             new AlertDialog.Builder(this).setTitle("选择要撤销的设备").setItems(names,(d,p)->confirm("撤销 "+names[p]+"？",()->LumiTrust.revoke(ids[p]))).setNegativeButton("返回",null).show();});
         btn("撤销全部配对及订阅授权",()->confirm("全部设备将需要重新配对",()->{LumiTrust.revoke(null);LumiTrust.clearApprovals();LumiTrust.refresh();}));
@@ -32,6 +33,30 @@ public final class LumiBridgeActivity extends Activity {
         btn("停止服务并关闭开机启动",()->{LumiTrust.prefs().edit().putBoolean("enabled",false).apply();stopService(new Intent(this,LumiBridgeService.class));refresh();});
         if(!LumiTrust.prefs().contains("enabled")){LumiTrust.prefs().edit().putBoolean("enabled",true).apply();LumiTrust.refresh();}
         if(LumiTrust.prefs().getBoolean("enabled",false))LumiBridgeService.start(this);
+    }
+    private static String grantLabel(String id){
+        String grant=LumiTrust.localGrant(id);
+        return "granted".equals(grant)?"已授予订阅控制":"pending".equals(grant)?"待确认设备":"旧版配对";
+    }
+    private void approveDevice(){
+        Map<String,String> devices=LumiTrust.devices();
+        List<String> ids=new ArrayList<>(),labels=new ArrayList<>();
+        for(String id:devices.keySet())if("pending".equals(LumiTrust.localGrant(id))){
+            ids.add(id);labels.add(devices.get(id)+" · "+LumiSignatures.fingerprint(LumiTrust.keyFor(id)));
+        }
+        if(ids.isEmpty()){Toast.makeText(this,"暂无待确认设备，请在 LumiBox 发起配对",Toast.LENGTH_SHORT).show();return;}
+        new AlertDialog.Builder(this).setTitle("选择新配对设备（只需一次）").setItems(labels.toArray(new String[0]),(d,i)->{
+            final String id=ids.get(i),key=LumiTrust.keyFor(id);
+            if(!"pending".equals(LumiTrust.localGrant(id))||key.isEmpty()){refresh();return;}
+            String fingerprint=LumiSignatures.fingerprint(key);
+            new AlertDialog.Builder(this).setTitle("核对 LumiBox 设备指纹")
+                .setMessage(devices.get(id)+"\n"+fingerprint+
+                    "\n\n请同时查看 LumiBox 配对页，确认 16 位设备指纹完全一致。确认一次后，此设备可自动同步它选择的订阅，包括其发来的第三方插件；插件可能在安卓本机运行。只信任你控制的设备。可随时撤销。")
+                .setPositiveButton("指纹一致，信任此设备",(dialog,w)->{
+                    boolean ok=LumiTrust.grantLocal(id,key);Toast.makeText(this,ok?"已授权设备":"授权请求已失效，请重新配对",Toast.LENGTH_SHORT).show();refresh();
+                }).setNegativeButton("拒绝并撤销",(dialog,w)->{LumiTrust.revoke(id);refresh();})
+                .setNeutralButton("稍后确认",null).show();
+        }).setNegativeButton("关闭",null).show();
     }
     private void manageSources(){
         EditText input=new EditText(this);input.setSingleLine(true);input.setHint("输入或粘贴你信任的完整订阅地址");
@@ -52,7 +77,15 @@ public final class LumiBridgeActivity extends Activity {
         status.setText("状态："+LumiBridgeService.state+"    地址："+LumiSources.lan()+"\n设备："+LumiBridgeService.deviceName()+"    已配对："+LumiTrust.devices().size()+"    保活："+(LumiTrust.prefs().getBoolean("wake",false)?"开启":"关闭")+"\n当前已同步订阅域名："+(current==null||current.isEmpty()?"无":current));
         String siteFailure = LumiSources.lastSiteFailure;
         if (!siteFailure.isEmpty()) status.append("\n最近片源错误：" + siteFailure);
-        code.setText("配对码："+LumiTrust.display());}
+        code.setText("配对码："+LumiTrust.display());
+        int count=0;StringBuilder pending=new StringBuilder();
+        for(Map.Entry<String,String> device:LumiTrust.devices().entrySet())if("pending".equals(LumiTrust.localGrant(device.getKey()))){
+            count++;pending.append("\n待确认设备：").append(device.getValue()).append(" · ").append(LumiSignatures.fingerprint(LumiTrust.keyFor(device.getKey())));
+        }
+        if(count>0)code.append(pending.toString());
+        approveDevice.setText(count==0?"确认配对设备权限（暂无）":"确认配对设备权限（"+count+" 台）");
+        approveDevice.setEnabled(count>0);
+    }
     private final Runnable tick=new Runnable(){public void run(){refresh();ui.postDelayed(this,2000);}};
     @Override public void onResume(){super.onResume();ui.post(tick);}
     @Override public void onPause(){ui.removeCallbacks(tick);super.onPause();}

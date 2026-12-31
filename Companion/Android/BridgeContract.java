@@ -10,15 +10,106 @@ import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.security.*;
+import java.security.interfaces.ECPublicKey;
+import java.security.spec.ECGenParameterSpec;
+import java.math.BigInteger;
 import javax.crypto.*;
 import javax.crypto.spec.SecretKeySpec;
 public final class BridgeContract{
-    int tests;String peer="192.168.1.9",host="192.168.1.4:9978";Map<String,String> headers=new HashMap<>(),params=new HashMap<>();int status;
+    int tests;String peer="192.168.1.9",host="192.168.1.4:9978";Map<String,String> headers=new HashMap<>(),params=new HashMap<>();int status;boolean responseClosed;
     void expect(boolean ok,String name){if(!ok)throw new AssertionError(name);tests++;}
     IHTTPSession session(Method method,String body){byte[] bytes=body.getBytes(StandardCharsets.UTF_8);Map<String,String> h=new HashMap<>(headers);h.put("host",host);h.put("content-type","application/json");h.put("content-length",""+bytes.length);InputStream in=new ByteArrayInputStream(bytes);return (IHTTPSession)Proxy.newProxyInstance(getClass().getClassLoader(),new Class[]{IHTTPSession.class},(p,m,a)->{switch(m.getName()){
         case "getHeaders":return h;case "getInputStream":return in;case "getRemoteIpAddress":return peer;case "getMethod":return method;case "getParms":return params;case "getQueryParameterString":return "file=safe";default:throw new AssertionError(m);}});}
-    JsonObject request(Method m,String path,String body)throws Exception{Response r=new LumiSources().doResponse(session(m,body),path,null);status=r.getStatus().getRequestStatus();InputStream in=r.getData();ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] buf=new byte[128];int n;while((n=in.read(buf))>=0)out.write(buf,0,n);r.close();return new JsonParser().parse(out.toString("UTF-8")).getAsJsonObject();}
+    JsonObject request(Method m,String path,String body)throws Exception{Response r=new LumiSources().doResponse(session(m,body),path,null);status=r.getStatus().getRequestStatus();responseClosed=r.isCloseConnection();InputStream in=r.getData();ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] buf=new byte[128];int n;while((n=in.read(buf))>=0)out.write(buf,0,n);r.close();return new JsonParser().parse(out.toString("UTF-8")).getAsJsonObject();}
     String pair(String c)throws Exception{return request(Method.POST,"/lumi/pair","{\"code\":\""+c+"\",\"deviceName\":\"QA TV\"}").get("token").getAsString();}
+    private static KeyPair keyPair()throws Exception{
+        KeyPairGenerator g=KeyPairGenerator.getInstance("EC");g.initialize(new ECGenParameterSpec("secp256r1"));return g.generateKeyPair();
+    }
+    private static void coordinate(BigInteger n,byte[] out,int offset){byte[] b=n.toByteArray();System.arraycopy(b,Math.max(0,b.length-32),out,offset+32-Math.min(32,b.length),Math.min(32,b.length));}
+    private static String rawPoint(KeyPair pair){ECPublicKey p=(ECPublicKey)pair.getPublic();byte[] raw=new byte[65];raw[0]=4;coordinate(p.getW().getAffineX(),raw,1);coordinate(p.getW().getAffineY(),raw,33);return LumiTrust.enc(raw);}
+    private static String sign(KeyPair pair,String payload)throws Exception{
+        Signature sig=Signature.getInstance("SHA256withECDSA");sig.initSign(pair.getPrivate());sig.update(payload.getBytes(StandardCharsets.UTF_8));return LumiTrust.enc(sig.sign());
+    }
+    JsonObject pairing(KeyPair key,String code,String name)throws Exception{
+        String pk=rawPoint(key);JsonObject body=new JsonObject();body.addProperty("code",code);body.addProperty("deviceName",name);
+        body.addProperty("publicKey",pk);body.addProperty("proof",sign(key,"LumiBridge-pair-v2\n"+code+"\n"+name+"\n"+pk));return body;
+    }
+    String nonce(String t)throws Exception{
+        JsonObject out=request(Method.POST,"/lumi/"+t+"/switchChallenge","{}");expect(status==200&&out.get("ttlSeconds").getAsInt()==60,"signed challenge TTL");
+        String n=out.get("nonce").getAsString();expect(n.matches("[0-9a-f]{32}"),"128-bit hex nonce");return n;
+    }
+    JsonObject signed(KeyPair key,String t,String n,String url)throws Exception{
+        JsonObject out=new JsonObject();out.addProperty("url",url);out.addProperty("nonce",n);
+        out.addProperty("signature",sign(key,"LumiBridge-switch-v2\n"+LumiTrust.enc(LumiTrust.hash(t))+"\n"+n+"\n"+LumiTrust.enc(LumiTrust.hash(url))));return out;
+    }
+    void signedGrant(String legacyToken)throws Exception{
+        // Static interoperability vector generated with CryptoKit, a publicly known test-only 01...01 private scalar.
+        String swiftKey="BG_wO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW_AdxT9sCwx-7ni0DG_30lqW4igrmJzvccFEo";
+        String swiftPair="MEYCIQDhwKTpX2HDGZf2QLXZs1uJASoY2BU2MnYJbpGo0_e7xwIhALE9ZWscvk304WcLEe4PUblr4e0vGzJYVeCJdo4CLfM9";
+        String swiftSwitch="MEQCIBlN_2XX6wn3xNwI5X3mPl4EMTZYii8lvLIVV7q5dwHnAiBXhzNgzQGd9sBa8GC8-q-O-Th94b06FODv9qKHXCym3Q";
+        String vectorToken="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",vectorNonce="11111111111111111111111111111111",vectorURL="https://example.invalid/cfg?fixture=%E7%BD%91";
+        expect(LumiSignatures.fingerprint(swiftKey).equals("1992d0bda44f37e7"),"CryptoKit and JDK fingerprint match");
+        expect(LumiSignatures.verifies(swiftKey,"LumiBridge-pair-v2\n123456\nFixture TV\n"+swiftKey,swiftPair),"CryptoKit pairing DER/X9.63 interoperability");
+        expect(LumiSignatures.verifies(swiftKey,"LumiBridge-switch-v2\n"+LumiTrust.enc(LumiTrust.hash(vectorToken))+"\n"+vectorNonce+"\n"+LumiTrust.enc(LumiTrust.hash(vectorURL)),swiftSwitch),"CryptoKit signed URL SHA-256 and canonical payload interoperability");
+        KeyPair key=keyPair(),untrusted=keyPair();
+        final int baseline=SourceManager.changes;
+        final String name="Fixture trusted TV";
+        LumiTrust.refresh();String pin=LumiTrust.display();
+        JsonObject req=pairing(key,pin,name);req.addProperty("publicKey",rawPoint(untrusted));
+        request(Method.POST,"/lumi/pair",req.toString());expect(status==403,"substituted key cannot pass possession proof");
+        req=pairing(key,pin,name);
+        JsonObject pairing=request(Method.POST,"/lumi/pair",req.toString());
+        expect(status==200&&pairing.get("subscriptionGrant").getAsString().equals("pending"),"new key requires one local device confirmation");
+        String token=pairing.get("token").getAsString(),id=LumiTrust.enc(LumiTrust.hash(token)),path="/lumi/"+token+"/";
+        String pk=rawPoint(key),fp=LumiSignatures.fingerprint(pk);
+        expect(fp.matches("[0-9a-f]{16}")&&pairing.get("fingerprint").getAsString().equals(fp),"role-bound device fingerprint");
+        expect(request(Method.GET,path+"status","").get("subscriptionGrant").getAsString().equals("pending"),"pending status readable");
+        request(Method.GET,path+"config","");expect(status==403,"pending token cannot fetch plugin config");
+        request(Method.GET,path+"s-"+LumiSources.label("fixture"),"");expect(status==403,"pending token cannot invoke a plugin");
+        request(Method.POST,path+"switchChallenge","{}");expect(status==403&&responseClosed,"pending challenge refused and early POST closes connection");
+        request(Method.POST,path+"switch","{\"url\":\"https://fixtures.example/private\"}");expect(status==403&&SourceManager.changes==baseline,"pending cannot switch");
+        expect(!LumiTrust.grantLocal(id,rawPoint(untrusted)),"stale/incorrect confirmation key refused");
+        expect(LumiTrust.grantLocal(id,pk)&&!LumiTrust.grantLocal(id,pk),"device grant only local, one time");
+        expect(request(Method.GET,path+"status","").get("subscriptionGrant").getAsString().equals("granted"),"approved status");
+        expect(!LumiTrust.prefs().getAll().toString().contains(token),"only token digest is persisted");
+        String u="https://fixtures.example/new-subscription?fixture=1",u2="http://another.example/new-source?q=two";
+        expect(!LumiTrust.trusted(u,VodConfig.getUrl()),"v2 fixture is not registered per-source");
+        request(Method.POST,path+"switch","{\"url\":\""+u+"\"}");expect(status==403&&SourceManager.changes==baseline,"stolen granted bearer cannot switch without signature");
+        String n=nonce(token),leg="/lumi/"+legacyToken+"/";
+        JsonObject legitimate=signed(key,token,n,u),tampered=signed(key,token,n,u);
+        tampered.addProperty("url",u2);
+        request(Method.POST,path+"switch",tampered.toString());expect(status==403&&SourceManager.changes==baseline,"URL tampering refused");
+        request(Method.POST,path+"switch",signed(untrusted,token,n,u).toString());expect(status==403&&SourceManager.changes==baseline,"wrong signing key refused");
+        request(Method.POST,leg+"switch",legitimate.toString());expect(status==403,"signature cannot upgrade legacy token");
+        request(Method.POST,path+"switch",legitimate.toString());expect(status==200&&SourceManager.changes==baseline+1&&u.equals(SourceManager.lastSavedURL),"first new source automatically switches after device grant");
+        request(Method.POST,path+"switch",legitimate.toString());expect(status==403&&SourceManager.changes==baseline+1,"one-use nonce rejects replay");
+        n=nonce(token);JsonObject second=signed(key,token,n,u2);
+        request(Method.POST,path+"switch",second.toString());expect(status==200&&SourceManager.changes==baseline+2&&u2.equals(SourceManager.lastSavedURL),"second unrelated source automatically switches, no local per-source approval");
+        n=nonce(token);String invalid="file:///private/example";
+        request(Method.POST,path+"switch",signed(key,token,n,invalid).toString());expect(status==400&&SourceManager.changes==baseline+2,"signed request cannot bypass URL checks");
+        JsonObject expiring=signed(key,token,n,u);
+        java.lang.reflect.Field clock=android.os.SystemClock.class.getField("offset");
+        long old=clock.getLong(null);clock.setLong(null,old+60001);
+        request(Method.POST,path+"switch",expiring.toString());expect(status==403&&SourceManager.changes==baseline+2,"signed challenge expires");
+        JsonObject signedBeforeRevoke=signed(key,token,nonce(token),u);
+        LumiTrust.revoke(id);
+        request(Method.POST,path+"switch",signedBeforeRevoke.toString());expect(status==404&&SourceManager.changes==baseline+2,"revocation denies issued challenge");
+        expect(!LumiTrust.auth(token)&&!LumiTrust.grantLocal(id,pk),"revocation removes permission");
+        LumiTrust.refresh();req=pairing(key,LumiTrust.display(),name);
+        pairing=request(Method.POST,"/lumi/pair",req.toString());String pendingToken=pairing.get("token").getAsString();
+        String pendingId=LumiTrust.enc(LumiTrust.hash(pendingToken));
+        LumiTrust.refresh(); // Refreshing a PIN does not retarget the pending local approval.
+        expect("pending".equals(LumiTrust.grant(pendingToken)),"new PIN leaves pending identity intact");
+        clock.setLong(null,old+660002);
+        request(Method.GET,"/lumi/"+pendingToken+"/status","");expect(status==404&&!LumiTrust.grantLocal(pendingId,pk),"expired pending cannot be confirmed or downgraded to legacy");
+        // Test-only simulated process restart while awaiting local approval.
+        LumiTrust.refresh();pairing=request(Method.POST,"/lumi/pair",pairing(key,LumiTrust.display(),name).toString());
+        String unfinished=pairing.get("token").getAsString();
+        java.lang.reflect.Field map=LumiTrust.class.getDeclaredField("pending");map.setAccessible(true);((Map<?,?>)map.get(null)).clear();
+        expect(!LumiTrust.auth(unfinished),"unfinished pairing cannot survive restart as legacy");
+        clock.setLong(null,old);
+    }
     void run()throws Exception{
         LumiBridgeService.active=true;
         VodConfig.empty=true;LumiSources.restoreIfEmpty();LumiSources.restoreIfEmpty();expect(VodConfig.restores==1,"restore saved once when empty");
@@ -113,6 +204,22 @@ public final class BridgeContract{
         }
         expect(LumiDiagnostics.failure(problems[0]).detail.equals("jar_download: IOException (HTTP 403)"),"download status alone retained");
         expect(pluginFailure.get("detail").getAsString().equals("plugin_class: NoClassDefFoundError"),"site error uses typed root class");
+        javax.net.ssl.SSLHandshakeException handshake=new javax.net.ssl.SSLHandshakeException(secret);
+        handshake.initCause(new java.security.cert.CertPathValidatorException(secret,new java.security.cert.CertificateExpiredException(secret)));
+        expect(LumiDiagnostics.failure(new IllegalStateException("源插件下载失败",handshake)).detail.equals("plugin_tls: CertificateExpiredException (TLS certificate_expired)"),"TLS nested certificate expiry");
+        javax.net.ssl.SSLHandshakeException early=new javax.net.ssl.SSLHandshakeException(secret);
+        early.initCause(new java.security.cert.CertificateNotYetValidException(secret));
+        expect(LumiDiagnostics.failure(early).detail.equals("plugin_tls: CertificateNotYetValidException (TLS certificate_not_yet_valid)"),"TLS certificate not yet valid");
+        javax.net.ssl.SSLHandshakeException trust=new javax.net.ssl.SSLHandshakeException(secret);
+        trust.initCause(new java.security.cert.CertPathValidatorException("Trust anchor for certification path not found.",new Exception(secret)));
+        expect(LumiDiagnostics.failure(trust).detail.equals("plugin_tls: CertPathValidatorException (TLS certificate_trust)"),"TLS cert validation root class retained despite opaque inner cause");
+        javax.net.ssl.SSLHandshakeException opaque=new javax.net.ssl.SSLHandshakeException(secret);opaque.initCause(new Exception(secret));
+        expect(LumiDiagnostics.failure(opaque).detail.equals("plugin_tls: SSLHandshakeException (TLS unknown)"),"TLS unknown cause retains known SSL class");
+        expect(LumiDiagnostics.failure(new javax.net.ssl.SSLPeerUnverifiedException("Hostname "+secret+" not verified")).detail.equals("plugin_tls: SSLPeerUnverifiedException (TLS hostname)"),"TLS hostname mismatch redacts domain");
+        expect(LumiDiagnostics.failure(new javax.net.ssl.SSLPeerUnverifiedException("HTTPS downgrade refused")).detail.equals("plugin_tls: SSLPeerUnverifiedException (TLS https_downgrade)"),"TLS downgrade exact upstream marker");
+        expect(LumiDiagnostics.failure(new javax.net.ssl.SSLProtocolException(secret)).detail.equals("plugin_tls: SSLProtocolException (TLS protocol)"),"TLS explicit protocol failure");
+        javax.net.ssl.SSLHandshakeException proxy=new javax.net.ssl.SSLHandshakeException(secret);proxy.initCause(new IOException("HTTP 407 "+secret));
+        expect(LumiDiagnostics.failure(proxy).detail.equals("plugin_tls: SSLHandshakeException (TLS proxy)"),"TLS numeric proxy signal");
         LumiDiagnostics.began(VodConfig.get(),"fixture.jar");LumiDiagnostics.failed(VodConfig.get(),"fixture.jar",problems[0]);
         JsonObject statusJson=request(Method.GET,path+"status","");
         expect(statusJson.get("lastSiteFailure").getAsString().equals(pluginFailure.get("detail").getAsString()),"status records last site error safely");
@@ -127,6 +234,7 @@ public final class BridgeContract{
         peer="192.168.1.9";headers.put("Origin","null");request(Method.POST,path+"switch",httpBody);expect(status==403,"origin switch refused");headers.clear();
         host="not-local";request(Method.POST,path+"switch",httpBody);expect(status==403,"foreign Host switch refused");host="192.168.1.4:9978";
         LumiSources.SWITCH.acquire();try{request(Method.POST,path+"switch",httpBody);expect(status==409,"switch mutex");}finally{LumiSources.SWITCH.release();}
+        signedGrant(t);
         android.os.SystemClock.class.getField("offset").setLong(null,61000);
         boolean full=true;for(int i=0;i<300;i++)full &= LumiTrust.proofs(challenge,endpoint)!=null;
         expect(full && LumiTrust.proofs(challenge,endpoint)==null,"300 identity checks per window then busy");
