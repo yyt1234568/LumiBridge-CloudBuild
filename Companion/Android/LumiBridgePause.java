@@ -17,7 +17,7 @@ public final class LumiBridgePause {
         return (volatilePause&&volatileVerification||LumiRecoveryState.verification()||LumiTrust.prefs().getBoolean(WHY,false))?"verification_required":"plugin_paused";
     }
     static synchronized boolean pauseLocal(boolean verification){
-        volatilePause=true;volatileVerification=verification||LumiRecoveryState.verification()||LumiTrust.prefs().getBoolean(WHY,false);
+        LumiUiBoundary.sessionChanged();volatilePause=true;volatileVerification=verification||LumiRecoveryState.verification()||LumiTrust.prefs().getBoolean(WHY,false);
         LumiTrust.invalidateChallenges();
         // Do not clear device grants, fixed object approvals, source settings or the enabled service preference.
         if(!LumiRecoveryState.writePause(volatileVerification))return false;
@@ -28,7 +28,7 @@ public final class LumiBridgePause {
         LumiTrust.invalidateChallenges();
         if(!LumiTrust.prefs().edit().putBoolean(KEY,false).putBoolean(WHY,false).commit())return false;
         if(!LumiRecoveryState.clear())return false;
-        volatileVerification=false;volatilePause=false;return true;
+        LumiUiBoundary.sessionChanged();volatileVerification=false;volatilePause=false;return true;
     }
     public static void requirePlugin(){
         if(paused())throw new IllegalStateException("第三方插件已由用户暂停",new IOException(reason()));

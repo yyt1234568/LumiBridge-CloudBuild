@@ -711,6 +711,36 @@ public final class BridgeContract{
         LumiSources.SWITCH.acquire();try{request(Method.POST,path+"switch",httpBody);expect(status==409,"switch mutex");}finally{LumiSources.SWITCH.release();}
         officialGitee();
         fixedGitee(t);
+        // Build25: no user UI is inspected. Pure boundary/publisher tests plus production HTTP route.
+        expect(!LumiUiBoundary.eligible(false,false,false)&&!LumiUiBoundary.eligible(true,true,false)&&!LumiUiBoundary.eligible(true,false,true)&&LumiUiBoundary.eligible(true,false,false),"only explicit native non-bridge session can access actual official Activity");
+        expect(!LumiUiBoundary.allowsForegroundAction(),"background bridge never queues a foreground UI action");
+        LumiUiBoundary.Probe recorded;
+        android.os.Handler callbacks=new android.os.Handler();
+        final int[] ran={0};Runnable optional=()->{ran[0]++;expect(LumiUiBoundary.remoteThread(),"remote main callback retains exact request scope");LumiUiBoundary.actionDenied();};
+        try(LumiUiBoundary.Scope remote=LumiUiBoundary.remote()){
+            recorded=remote.probe();LumiUiBoundary.activityDenied();
+            expect(recorded.lookedUp()&&!recorded.requested(),"plain context query does not mean authentication needed");
+            LumiUiBoundary.post(callbacks,optional,0);LumiUiBoundary.remove(callbacks,optional);callbacks.drain();
+            expect(ran[0]==0&&!recorded.requested(),"removing original remote callback cancels wrapped callback");
+            LumiUiBoundary.post(callbacks,optional,100);
+        }
+        expect(!LumiUiBoundary.remoteThread(),"remote request thread scope restored");
+        callbacks.drain();
+        expect(ran[0]==1&&recorded.requested()&&!LumiUiBoundary.remoteThread(),"deferred callback kept exact closed-request identity, no leak to subsequent work");
+        Runnable localCallback=()->{expect(!LumiUiBoundary.remoteThread(),"normal local main-thread callback unchanged");ran[0]++;};
+        LumiUiBoundary.post(callbacks,localCallback,0);callbacks.drain();expect(ran[0]==2,"ordinary callbacks still execute");
+        long gen=LumiUiBoundary.generation();expect(LumiSources.beginLocalPlayback()&&LumiUiBoundary.generation()!=gen&&LumiUiBoundary.allowsForegroundAction(),"explicit local mode allows official UI after new session");
+        try(LumiUiBoundary.Scope oldRemote=LumiUiBoundary.remote()){expect(!LumiUiBoundary.allowsForegroundAction(),"remote scope cannot access official UI even during later local session");}
+        LumiSources.endLocalPlayback();
+        expect(!LumiUiBoundary.allowsForegroundAction()&&LumiUiBoundary.generation()>gen,"local exit invalidates prior foreground queue generation");
+        params.clear();params.put("play","fixture-activity-query");JsonObject queryOnly=request(Method.GET,site,"");
+        expect(status==200&&queryOnly.has("url"),"mere context lookup does not falsely fail an otherwise playable provider");
+        params.put("play","fixture-interface");JsonObject interaction=request(Method.GET,site,"");
+        expect(status==409&&"parser_interactive_required".equals(interaction.get("error").getAsString())&&!interaction.has("url"),"explicit remote UI request returns TV24 known interaction code rather than fake playback");
+        params.put("play","fixture-async-interface");JsonObject deferred=request(Method.GET,site,"");
+        expect(status==409&&"parser_interactive_required".equals(deferred.get("error").getAsString()),"actual worker scope preserves explicit UI denial");
+        params.clear();params.put("play","fixture");expect(request(Method.GET,site,"").has("url")&&status==200,"new normal playback unaffected by previous denied UI callback");
+        params.clear();
         recoveryProcessContract();
         recoveryAndRotation(t);
         params.clear();params.put("wd","fixture");params.put("quick","true");

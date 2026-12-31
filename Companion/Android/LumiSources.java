@@ -44,12 +44,12 @@ public final class LumiSources implements Process {
             if(localPlayback()||LumiBridgePause.paused()||LumiRemoteParser.pending()||SWITCH.availablePermits()==0
                     ||SourceManager.busy()||restoreBusy())return false;
             if(!LumiTrust.prefs().edit().putBoolean("localPlaybackActive",true).commit())return false;
-            clearGrants();localPlayback=true;return true;
+            clearGrants();localPlayback=true;LumiUiBoundary.sessionChanged();return true;
         }finally{SOURCE.writeLock().unlock();}
     }
     static void endLocalPlayback(){
         clearGrants();
-        if(LumiTrust.prefs().edit().remove("localPlaybackActive").commit())localPlayback=false;
+        if(LumiTrust.prefs().edit().remove("localPlaybackActive").commit()){localPlayback=false;LumiUiBoundary.sessionChanged();}
     }
 
     private static String sourceId(){String url=VodConfig.getUrl();return url==null||url.isEmpty()?"":LumiTrust.enc(LumiTrust.hash(url));}
@@ -437,7 +437,7 @@ public final class LumiSources implements Process {
             }
             if(!get)return error(Status.METHOD_NOT_ALLOWED,"method");
             if(route.equals("status")){
-                JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.7.0");j.addProperty("build",24);j.addProperty("subscriptionGrant",cap);
+                JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.7.0");j.addProperty("build",25);j.addProperty("subscriptionGrant",cap);
                 SiteDiagnostic site=latestSite;
                 j.addProperty("lastSiteFailure","pending".equals(cap)||site==null||site.config!=v||!site.owner.equals(LumiTrust.enc(LumiTrust.hash(token)))?"":site.problem.detail);
                 if(!"pending".equals(cap)){
@@ -485,10 +485,13 @@ public final class LumiSources implements Process {
     }
     private Response siteResponse(SourceScope scope, Site site, Map<String, String> params, String lan, String peer,String token)
             throws InterruptedException {
-        try {
+        LumiUiBoundary.Scope ui=LumiUiBoundary.remote();
+        LumiUiBoundary.Probe probe=ui.probe();
+        try (LumiUiBoundary.Scope carried=ui) {
             if(LumiBridgePause.paused())return error(Status.CONFLICT,LumiBridgePause.reason());
             if(!LumiGiteePins.permitted(site.getJar()))return error(Status.CONFLICT,"pin_required");
             String raw=query(scope,site,params);boolean player=params.containsKey("play");
+            if(probe.requested())throw LumiUiBoundary.interactiveFailure();
             if(!scope.current())return error(Status.CONFLICT,"source_changed");
             try{
                 bounded(raw,MAX_JSON_BYTES);
@@ -504,7 +507,10 @@ public final class LumiSources implements Process {
             throw interrupted;
         } catch (Exception | LinkageError failure) {
             if(!scope.current()){clearGrants();return error(Status.CONFLICT,"source_changed");}
-            LumiDiagnostics.Problem f=LumiDiagnostics.failure(failure,"plugin");LumiTrace.failure(failure);
+            LumiPlayerEvidence.Signal observed=LumiPlayerEvidence.find(failure);
+            Throwable diagnosed=probe.requiresInteraction(failure)&&(observed==null||!observed.code.startsWith("provider_"))
+                ?LumiUiBoundary.interactiveFailure():failure;
+            LumiDiagnostics.Problem f=LumiDiagnostics.failure(diagnosed,"plugin");LumiTrace.failure(diagnosed);
             lastSiteFailure=f.detail;latestSite=new SiteDiagnostic(scope.config,token,f);
             JsonObject reply=new JsonObject();reply.addProperty("ok",false);reply.addProperty("error",f.code);
             f.addTo(reply);LumiDiagnostics.describePin(reply,token);

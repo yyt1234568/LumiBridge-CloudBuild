@@ -8,7 +8,7 @@ import os
 
 HERE = Path(__file__).resolve().parent
 PACKAGE = "com.fongmi.android.tv.server.process"
-NAMES = ["LumiRecoveryState","LumiRecoveryActivity","LumiMediaContract","LumiRemoteParser","LumiPlayerEvidence","LumiBridgePause","LumiSafeExitReceiver","LumiBridgeOrientation","LumiVerificationWindow","LumiGiteePins", "LumiGiteeFallback", "LumiGiteeHttp", "LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
+NAMES = ["LumiUiBoundary","LumiRecoveryState","LumiRecoveryActivity","LumiMediaContract","LumiRemoteParser","LumiPlayerEvidence","LumiBridgePause","LumiSafeExitReceiver","LumiBridgeOrientation","LumiVerificationWindow","LumiGiteePins", "LumiGiteeFallback", "LumiGiteeHttp", "LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
 
 def edit_once(text, old, new):
     if text.count(new) == 1: return text
@@ -34,6 +34,27 @@ def prepare(root, check=False):
     ap=edit_once(ap,"public void onCreate() {\n        super.onCreate();","public void onCreate() {\n        super.onCreate();\n        if ("+recover+".isRecoveryProcess(this)) return;")
     ap=edit_once(ap,"super.onTrimMemory(level);\n        MemorySignal.trim(this, level);","super.onTrimMemory(level);\n        if ("+recover+".isRecoveryProcess(this)) return;\n        MemorySignal.trim(this, level);")
     ap=edit_once(ap,"super.onLowMemory();\n        MemorySignal.low(this);","super.onLowMemory();\n        if ("+recover+".isRecoveryProcess(this)) return;\n        MemorySignal.low(this);")
+    boundary=PACKAGE+".LumiUiBoundary"
+    ap=edit_once(ap,"private final List<Consumer<Activity>> waiting = new ArrayList<>();",
+        "private final List<Consumer<Activity>> waiting = new ArrayList<>();\n    private long lumiWaitingSession=-1L;\n    private void lumiQueueSession(){long now="+boundary+".generation();if(lumiWaitingSession!=now){waiting.clear();lumiWaitingSession=now;}}")
+    ap=edit_once(ap,"public static Activity activity() {\n        return get().activity;\n    }",
+        "public static Activity activity() {\n        Activity front=get().activity;\n        if(!"+boundary+".allowsActivity(front)){"+boundary+".activityDenied();return null;}\n        return front;\n    }")
+    ap=edit_once(ap,"public static void whenInFront(Consumer<Activity> action) {\n        Activity front = activity();",
+        "public static void whenInFront(Consumer<Activity> action) {\n        if(!"+boundary+".allowsForegroundAction()){"+boundary+".actionDenied();return;}\n        get().lumiQueueSession();\n        Activity front = activity();")
+    # The normal main-thread work is still scheduled. Carry only a remote probe, while
+    # removing wrapped callbacks by the original Runnable identity as upstream did.
+    ap=edit_once(ap,"get().handler.post(runnable);",boundary+".post(get().handler,runnable,0L);")
+    ap=edit_once(ap,"get().handler.removeCallbacks(runnable);\n        if (delayMillis >= 0) get().handler.postDelayed(runnable, delayMillis);",
+        boundary+".remove(get().handler,runnable);\n        if(delayMillis>=0)"+boundary+".post(get().handler,runnable,delayMillis);")
+    ap=edit_once(ap,"get().handler.removeCallbacks(runnable);",boundary+".remove(get().handler,runnable);")
+    ap=edit_once(ap,"for (Runnable r : runnable) get().handler.removeCallbacks(r);","for(Runnable r:runnable)"+boundary+".remove(get().handler,r);")
+    ap=edit_once(ap,"if (activity != activity()) this.activity = activity;",
+        "if(!"+boundary+".allowsActivity(activity)){this.activity=null;return;}\n        lumiQueueSession();\n        this.activity=activity;")
+    ap=edit_once(ap,"if (activity == activity()) this.activity = null;","if(activity==this.activity)this.activity=null;")
+    # A previously scheduled native queue may run only within its original explicit
+    # local session, never after returning to the management interface.
+    ap=edit_once(ap,"post(() -> due.forEach(App::whenInFront));",
+        "long session="+boundary+".generation();\n        post(()->{if(session=="+boundary+".generation()&&"+boundary+".allowsForegroundAction())due.forEach(App::whenInFront);});")
     planned[application]=ap
 
     n=nano.read_text()
@@ -120,7 +141,7 @@ def prepare(root, check=False):
     caught="""timing("source_player", key, start, failure(error) + " drive=" + drive(flag) + spiderMs() + " " + net.end());
             com.fongmi.android.tv.cloudlogin.DriveLogins.failed(flag, error, asked, sites);
             throw error;"""
-    sa=edit_once(sa,caught,caught.replace("throw error;","throw "+evidence+'.mark(error,"plugin_call","plugin_call_failed");'))
+    sa=edit_once(sa,caught,caught.replace("com.fongmi.android.tv.cloudlogin.DriveLogins.failed(","if(nativeInteractive)com.fongmi.android.tv.cloudlogin.DriveLogins.failed(").replace("throw error;","throw "+evidence+'.mark(error,"plugin_call","plugin_call_failed");'))
     # Only the two actual JSON playback paths use this exact anchor.
     def every(text,old,new,count):
         if text.count(new)==count:return text
@@ -156,7 +177,64 @@ def prepare(root, check=False):
         }}catch(Exception failure){{throw {evidence}.mark(failure,"source_extract","plugin_extract_failed");}}
     }}
 """+marker)
+    # The official player scans windows and may choose a cloud drive. This must be
+    # reserved for the user-opened native activity, never a remote bridge request.
+    sa=edit_once(sa,"CloudLoginChooser.watch(true);",
+        "boolean nativeInteractive=!Boolean.TRUE.equals(LUMI_BRIDGE.get())&&"+boundary+".localInteractive();\n        if(nativeInteractive)CloudLoginChooser.watch(true);")
+    sa=edit_once(sa,"CloudLoginChooser.watch(false);","if(nativeInteractive)CloudLoginChooser.watch(false);")
+    for call in [
+        "com.fongmi.android.tv.cloudlogin.DriveLogins.played(flag, !result.getUrl().isEmpty(), asked, sites);",
+        "com.fongmi.android.tv.cloudlogin.DriveLogins.note();"
+    ]:sa=edit_once(sa,call,"if(nativeInteractive)"+call)
+    sa=edit_once(sa,"playerContent = loginAwareCall(spider, \"player\", Constant.TIMEOUT_VOD,\n                        () -> spider.playerContent(flag, id, VodConfig.get().getFlags()));",
+        "Callable<String> playerCall=() -> spider.playerContent(flag,id,VodConfig.get().getFlags());\n                playerContent=Boolean.TRUE.equals(LUMI_BRIDGE.get())||!"+boundary+".localInteractive()?spiderCall(spider,\"player\",Constant.TIMEOUT_VOD,playerCall):loginAwareCall(spider,\"player\",Constant.TIMEOUT_VOD,playerCall);")
+    # Carry the same explicit remote probe into the actual bounded spider worker.
+    sa=edit_once(sa,"return crawlerCall(spider, op, () -> WoggAddressCompatibility.call(spider, budgetMillis, () -> {}, operation));",
+        "Callable<T> lumen="+boundary+".carry(operation);\n        return crawlerCall(spider,op,()->WoggAddressCompatibility.call(spider,budgetMillis,()->{},lumen));")
+    sa=edit_once(sa,"return crawlerCall(spider, op, () -> WoggAddressCompatibility.call(spider, remaining, paused, () -> {}, operation));",
+        "Callable<T> lumen="+boundary+".carry(operation);\n        return crawlerCall(spider,op,()->WoggAddressCompatibility.call(spider,remaining,paused,()->{},lumen));")
+    sa=edit_once(sa,"return gatedCall(spider, scope, bounded(api, operation));",
+        "return gatedCall(spider,scope,bounded(api,"+boundary+".carry(operation)));")
+    sa=edit_once(sa,"() -> spiderCall(spider, \"homeVideo\", left, spider::homeVideoContent));",
+        boundary+".carry(()->spiderCall(spider,\"homeVideo\",left,spider::homeVideoContent)));")
     planned[siteApi]=sa
+    # Benign "show on the preceding page" notifications are not evidence a source
+    # demands authentication; suppress that optional UI in bridge mode without
+    # marking an interactive request.
+    notify=file("app/src/main/java/com/fongmi/android/tv/utils/Notify.java")
+    no=notify.read_text()
+    no=edit_once(no,"public static void showBehind(String text) {","public static void showBehind(String text) {\n        if(!"+boundary+".allowsForegroundAction())return;")
+    planned[notify]=no
+    # Official push extractor explicitly requests another native playback activity.
+    # This is not a remotely resolved playable address.
+    push=file("app/src/main/java/com/fongmi/android/tv/player/extractor/Push.java")
+    pu=push.read_text()
+    pu=edit_once(pu,"public String fetch(String url) throws Exception {","public String fetch(String url) throws Exception {\n        if(!"+boundary+".allowsForegroundAction()){"+boundary+".actionDenied();throw new java.io.IOException(\"Android interaction required\");}")
+    planned[push]=pu
+    # Old native UI frame watchers may have been posted just before the user exits.
+    # Every watcher checks the same explicit local session before any inspection.
+    chooser=file("app/src/main/java/com/fongmi/android/tv/cloudlogin/CloudLoginChooser.java")
+    cl=chooser.read_text()
+    cl=edit_once(cl,"private static boolean watching;","private static boolean watching;\n    private static long lumiWatcherSession;")
+    cl=edit_once(cl,"public static void watch(boolean active) {\n        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return;\n        App.post(() -> {",
+        "public static void watch(boolean active) {\n        if(Build.VERSION.SDK_INT<Build.VERSION_CODES.Q||!"+boundary+".allowsForegroundAction())return;\n        long requestedSession="+boundary+".generation();\n        App.post(()->{\n            if(requestedSession!="+boundary+".generation()||!"+boundary+".allowsForegroundAction())return;\n            if(lumiWatcherSession!=requestedSession){requests=0;watching=false;existing.clear();checked.clear();LoginWait.update(false);Choreographer.getInstance().removeFrameCallback(FRAME);}\n            lumiWatcherSession=requestedSession;")
+    cl=edit_once(cl,"public void doFrame(long frameTimeNanos) {\n            if (requests == 0",
+        "public void doFrame(long frameTimeNanos) {\n            if(lumiWatcherSession!="+boundary+".generation()||!"+boundary+".allowsForegroundAction()){requests=0;LoginWait.update(false);watching=false;existing.clear();checked.clear();return;}\n            if (requests == 0")
+    cl=edit_once(cl,"public static void onFocusLost(Activity activity) {\n        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return;",
+        "public static void onFocusLost(Activity activity) {\n        if(Build.VERSION.SDK_INT<Build.VERSION_CODES.Q||!"+boundary+".allowsActivity(activity))return;\n        long requestedSession="+boundary+".generation();")
+    cl=edit_once(cl,"if (activity.isFinishing() || activity.isDestroyed() || activity.hasWindowFocus() || SystemClock.elapsedRealtime() > until)",
+        "if(requestedSession!="+boundary+".generation()||!"+boundary+".allowsActivity(activity)||activity.isFinishing()||activity.isDestroyed()||activity.hasWindowFocus()||SystemClock.elapsedRealtime()>until)")
+    planned[chooser]=cl
+    drive=file("app/src/main/java/com/fongmi/android/tv/cloudlogin/DriveLoginWindow.java")
+    dl=drive.read_text()
+    dl=edit_once(dl,"private static boolean watching;","private static boolean watching;\n    private static long lumiWatcherSession;")
+    dl=edit_once(dl,"public static void expect() {\n        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return;\n        App.post(() -> watch(WATCH_MS));",
+        "public static void expect() {\n        if(Build.VERSION.SDK_INT<Build.VERSION_CODES.Q||!"+boundary+".allowsForegroundAction())return;\n        long requestedSession="+boundary+".generation();\n        App.post(()->{if(requestedSession=="+boundary+".generation()&&"+boundary+".allowsForegroundAction())watch(WATCH_MS);});")
+    dl=edit_once(dl,"private static void watch(long ms) {","private static void watch(long ms) {\n        if(!"+boundary+".allowsForegroundAction())return;\n        long session="+boundary+".generation();if(lumiWatcherSession!=session){watching=false;codeFor=null;before.clear();Choreographer.getInstance().removeFrameCallback(FRAME);until=0L;}\n        lumiWatcherSession=session;")
+    dl=edit_once(dl,"if (SystemClock.uptimeMillis() > until) {","if(lumiWatcherSession!="+boundary+".generation()||!"+boundary+".allowsForegroundAction()||SystemClock.uptimeMillis()>until){")
+    dl=edit_once(dl,"private static void expectCode(String label) {","private static void expectCode(String label) {\n        if(!"+boundary+".allowsForegroundAction())return;")
+    planned[drive]=dl
+
 
     # Existing source remains the authority; these wrappers only emit bounded metadata.
     jar=file("app/src/main/java/com/fongmi/android/tv/api/loader/JarLoader.java")

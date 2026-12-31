@@ -93,6 +93,12 @@ lastPlayFlag=f;lastPlayId=p;lastPlayCount++;
 if(p.equals("fixture-refusal"))throw LumiPlayerEvidence.provider(new IOException("Source response unavailable",new IOException("https://private.invalid/x?secret=token")), "403","403","","请您先验证接口",false);
 if(p.equals("fixture-extract"))throw LumiPlayerEvidence.mark(new IOException("hidden source"),"source_extract","plugin_extract_failed");
 if(p.equals("fixture-schema"))throw LumiPlayerEvidence.mark(new IOException("hidden provider"),"provider_response","plugin_response_schema");
+if(p.equals("fixture-activity-query"))com.fongmi.android.tv.server.process.LumiUiBoundary.activityDenied();
+if(p.equals("fixture-interface"))com.fongmi.android.tv.server.process.LumiUiBoundary.actionDenied();
+if(p.equals("fixture-async-interface")){
+    java.util.concurrent.Callable<String> inherited=com.fongmi.android.tv.server.process.LumiUiBoundary.carry(()->{com.fongmi.android.tv.server.process.LumiUiBoundary.actionDenied();return "no UI";});
+    java.util.concurrent.FutureTask<String> async=new java.util.concurrent.FutureTask<>(inherited);new Thread(async).start();async.get();
+}
 if(p.equals("fixture-revision"))com.fongmi.android.tv.api.config.VodConfig.revision++;
 if(p.equals("fixture-slow")){playInProgress=true;try{Thread.sleep(1500);}finally{playInProgress=false;}}
 return new Result("{}");}
@@ -122,6 +128,7 @@ public static Result searchContent(Site s,String term,boolean quick,String page)
         subprocess.run([javac,"--release","8","-encoding","UTF-8","-cp",classpath,"-d",str(out)]+sources,check=True)
         print("PASS: all production Lumi*.java compiled with JDK 17 + real API 30 android.jar + Gson + NanoHTTPD.",flush=True)
         fakes={"android.util.Base64":'''public class Base64{public static final int DEFAULT=0,URL_SAFE=8,NO_WRAP=2,NO_PADDING=1;public static byte[] decode(String s,int f){return ((f&URL_SAFE)!=0?java.util.Base64.getUrlDecoder():java.util.Base64.getDecoder()).decode(s);}public static String encodeToString(byte[] d,int f){java.util.Base64.Encoder e=(f&URL_SAFE)!=0?java.util.Base64.getUrlEncoder():java.util.Base64.getEncoder();return ((f&NO_PADDING)!=0?e.withoutPadding():e).encodeToString(d);}}''',
+               "android.os.Handler":'import java.util.*; public class Handler{public final List<Runnable> queue=new ArrayList<>();public Handler(){}public Handler(Looper l){}public boolean post(Runnable r){queue.add(r);return true;}public boolean postDelayed(Runnable r,long ms){queue.add(r);return true;}public void removeCallbacks(Runnable r){queue.removeIf(x->x==r);}public void drain(){while(!queue.isEmpty())queue.remove(0).run();}}',
                "android.os.Build":'public class Build {public static String MODEL="TV fixture";public static class VERSION{public static int SDK_INT=30;}}',"android.os.SystemClock":'public class SystemClock {public static long offset=0;public static long elapsedRealtime(){return offset+java.lang.System.nanoTime()/1000000L;}}'}
         fsrc=[write(fake,k,v) for k,v in fakes.items()];cptest=os.pathsep.join(map(str,[out,gson,nano,android]))
         subprocess.run([javac,"--release","8","-encoding","UTF-8","-d",str(shim),"-cp",cptest]+fsrc+[str(HERE/"BridgeContract.java")],check=True)

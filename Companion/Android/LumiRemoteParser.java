@@ -231,7 +231,7 @@ public final class LumiRemoteParser {
         if(base.loadedHash(site.getJar())==null||base.loadedHash(site.getJar()).isEmpty())throw failure("parser_unavailable","parser_select");
         if(!pluginPending.compareAndSet(false,true))throw failure("busy","parser_plugin");
         CompletableFuture<Resolved> answer=new CompletableFuture<>();
-        Thread worker=new Thread(()->{
+        Thread worker=new Thread(LumiUiBoundary.carry((Runnable)()->{
             try{
                 LumiBridgePause.requirePlugin();
                 org.json.JSONObject raw;
@@ -261,7 +261,7 @@ public final class LumiRemoteParser {
                 answer.complete(new Resolved(value.getUrl().v(),safe));
             }catch(Throwable failure){answer.completeExceptionally(LumiPlayerEvidence.mark(failure,"parser_plugin","parser_failed"));}
             finally{pluginPending.set(false);}
-        },"lumi-parser");
+        }),"lumi-parser");
         worker.setDaemon(true);
         try{worker.start();}catch(RuntimeException | Error failure){pluginPending.set(false);throw failure;}
         try{return answer.get(LIMIT_MS,TimeUnit.MILLISECONDS);}

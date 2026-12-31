@@ -21,7 +21,7 @@ public final class LumiBridgeActivity extends Activity {
     @Override public void onCreate(Bundle b){
         super.onCreate(b);scroll=new ScrollView(this);scroll.setFillViewport(true);box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setBackgroundColor(Color.rgb(19,27,38));scroll.addView(box);setContentView(scroll);layoutFor(getResources().getConfiguration());
         verification=new LumiVerificationWindow(this,this::openRecovery);
-        title("LumiBridge · 电视解析节点 0.7.0 (24)",30);status=info();code=info();
+        title("LumiBridge · 电视解析节点 0.7.0 (25)",30);status=info();code=info();
         title("新设备配对时只核对一次设备指纹并确认订阅控制权限；之后由该设备自动选择订阅。第三方插件可能在本机运行。仅限可信设备及家庭网。",16);
         btn("开启 / 重启转接服务",()->{LumiTrust.prefs().edit().putBoolean("enabled",true).apply();LumiBridgeService.start(this);}).requestFocus();
         pausePlugins=btn("暂停插件并安全退出",this::pauseOrResume);
