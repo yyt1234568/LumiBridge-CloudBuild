@@ -76,6 +76,11 @@ public final class LumiSources implements Process {
     public static void clearProxyContext(){BOUND_PROXY.remove();}
     public static LumiLiveBridge.ProxyBinding boundLiveProxy(){return BOUND_PROXY.get();}
     static synchronized void clearGrants(){grants.clear();LumiLiveBridge.clear();}
+    static synchronized void revokeLiveGrants(String owner,String source,String id){
+        grants.entrySet().removeIf(e->{LumiLiveBridge.ProxyBinding bound=e.getValue().bound;
+            if(bound==null||!bound.matches(owner,source,id))return false;
+            bound.revoked=true;return true;});
+    }
     private static synchronized void grant(String peer,String url,LumiLiveBridge.ProxyBinding bound){
         try{URI u=new URI(url);if(!"/proxy".equals(u.getRawPath())&&!u.getRawPath().startsWith("/proxy/"))return;
             String key=peer+" "+u.getRawPath()+"?"+(u.getRawQuery()==null?"":u.getRawQuery());
@@ -251,13 +256,13 @@ public final class LumiSources implements Process {
         JsonArray groups=new JsonArray();
         // A native pass override can discard the original password during group parsing.
         // Never project that private local override into a remote view.
-        if(live.isPass())return groups;
+        if(live.lumiRemoteRestricted())return groups;
         if(live.getGroups()!=null)for(Group group:live.getGroups()){
-            if(group==null||group.isKeep()||group.isHidden()||!group.getPass().isEmpty())continue;
+            if(!LumiLiveBridge.publicGroup(group))continue;
             JsonArray channels=new JsonArray();
             if(group.getChannel()!=null)for(Channel ch:group.getChannel()){
                 if(ch==null||ch.getUrls()==null||ch.getUrls().isEmpty())continue;
-                channels.add(LumiLiveBridge.channel(ch));
+                channels.add(LumiLiveBridge.channel(ch,!live.getApi().isEmpty()));
             }
             if(channels.size()>0){JsonObject item=new JsonObject();item.addProperty("group",group.getName());item.add("channels",channels);groups.add(item);}
         }return groups;
@@ -266,17 +271,28 @@ public final class LumiSources implements Process {
         JsonArray a=new JsonArray();if(l==null||l.getLives()==null||!LumiLiveBridge.shared())return a;
         String source=sourceId();int ordinal=0;
         for(Live live:l.getLives()){
-            int index=ordinal++;if(live==null||a.size()>=128)continue;
+            int index=ordinal++;if(live==null||a.size()>=128||live.lumiRemoteRestricted())continue;
             JsonObject j=new JsonObject();j.addProperty("name",live.getName());j.addProperty("timeZone",live.getTimeZone());
-            if(!live.getApi().isEmpty()){
+            if(!live.getApi().isEmpty()&&!live.lumiInlineDeclared()){
+                if(!LumiLiveBridge.dynamicAllowed(live))continue;
                 String liveID=LumiLiveBridge.id(source,index,live);
                 j.addProperty("bridgeLiveId",liveID);j.addProperty("bridgeDynamic",true);
                 j.addProperty("bridgeLiveAvailable",LumiLiveBridge.loadedCsp(live));
                 j.addProperty("url","./"+LumiLiveBridge.route(source,liveID));
                 // No dynamic package/crawler/API/extension/address/headers in the manifest.
             }else{
-                JsonArray groups=groups(live);if(groups.size()>0)j.add("groups",groups);
-                j.addProperty("url",live.getUrl());j.addProperty("ua",live.getUa());j.addProperty("referer",live.getReferer());j.addProperty("origin",live.getOrigin());j.addProperty("epg",live.getEpg());
+                JsonArray groups=groups(live);
+                // Inline declaration or already parsed groups are authoritative, including an
+                // empty/malformed/all-protected list. A fallback URL/alias would let the
+                // consumer re-fetch the discarded protected group as an ordinary playlist.
+                if(live.lumiInlineDeclared()||!live.getGroups().isEmpty()){
+                    if(groups.size()==0)continue;
+                    j.add("groups",groups);
+                }else{
+                    if(!LumiMediaContract.httpMedia(live.getUrl()))continue;
+                    j.addProperty("url",live.getUrl());
+                }
+                j.addProperty("ua",live.getUa());j.addProperty("referer",live.getReferer());j.addProperty("origin",live.getOrigin());j.addProperty("epg",live.getEpg());
                 if(live.getHeader()!=null)j.add("header",playbackHeaders(live.getHeader()));
                 if(live.getCatchup()!=null)j.add("catchup",JSON.toJsonTree(live.getCatchup()));
             }
@@ -499,7 +515,7 @@ public final class LumiSources implements Process {
             }
             if(!get)return error(Status.METHOD_NOT_ALLOWED,"method");
             if(route.equals("status")){
-                JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.7.1");j.addProperty("build",26);j.addProperty("subscriptionGrant",cap);
+                JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.7.2");j.addProperty("build",27);j.addProperty("subscriptionGrant",cap);
                 SiteDiagnostic site=latestSite;
                 j.addProperty("lastSiteFailure","pending".equals(cap)||site==null||site.config!=v||!site.owner.equals(LumiTrust.enc(LumiTrust.hash(token)))?"":site.problem.detail);
                 if(!"pending".equals(cap)){

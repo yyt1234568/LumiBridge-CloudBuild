@@ -40,7 +40,7 @@ public final class LumiRemoteParser {
     }
     static JsonObject capabilities(){
         JsonObject j=new JsonObject();JsonArray types=new JsonArray();for(int t:new int[]{1,2,3,4})types.add(new JsonPrimitive(t));
-        j.addProperty("version",26);j.addProperty("signedReload",true);j.addProperty("dynamicLive",true);j.add("parserTypes",types);j.addProperty("webParser",false);
+        j.addProperty("version",27);j.addProperty("protectedGroupFiltering",true);j.addProperty("signedReload",true);j.addProperty("dynamicLive",true);j.add("parserTypes",types);j.addProperty("webParser",false);
         j.addProperty("multiQuality",true);j.addProperty("preparedCards",true);return j;
     }
     static JsonArray manifest(VodConfig config,String source){

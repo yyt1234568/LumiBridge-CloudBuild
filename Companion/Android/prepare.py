@@ -114,6 +114,26 @@ def prepare(root, check=False):
     liveSites='setLives(Json.safeListElement(object, "lives").stream().map(e -> Live.objectFrom(e, spider)).distinct().collect(Collectors.toCollection(ArrayList::new)));'
     lv=edit_once(lv,liveSites,liveSites+'\n        if (!loadPlugin && !spider.equals(originalSpider)) getLives().forEach(item -> { if (originalSpider.equals(item.getJar())) item.setJar(spider); });')
     planned[live]=lv
+    # Preserve raw inline declaration and remote-specific privacy without changing
+    # official local UI password state or persisting/serializing any password.
+    groupBean=file("app/src/main/java/com/fongmi/android/tv/bean/Group.java")
+    gb=groupBean.read_text()
+    gb=edit_once(gb,"private String pass;",
+        "private String pass;\n    private transient boolean lumiRawRemoteRestricted;\n    public void lumiRestrictRemote(){lumiRawRemoteRestricted=true;}\n    public boolean lumiRemoteRestricted(){return lumiRawRemoteRestricted||isHidden()||!getPass().isEmpty();}")
+    gb=edit_once(gb,"List<Group> items = App.gson().fromJson(str, listType);",
+        "List<Group> items = App.gson().fromJson(str, listType);\n        "+PACKAGE+".LumiLiveBridge.retainRawGroups(str,items);")
+    planned[groupBean]=gb
+    liveBean=file("app/src/main/java/com/fongmi/android/tv/bean/Live.java")
+    lb=liveBean.read_text()
+    lb=edit_once(lb,"private List<Group> groups;",
+        "private List<Group> groups;\n    @Ignore private transient boolean lumiRawInline,lumiRawRemoteRestricted;\n    public boolean lumiInlineDeclared(){return lumiRawInline;}\n    public boolean lumiRemoteRestricted(){return lumiRawRemoteRestricted||isPass();}")
+    lb=edit_once(lb,"public static Live objectFrom(JsonElement element, String spider) {\n        try {",
+        "public static Live objectFrom(JsonElement element, String spider) {\n        boolean lumiInline="+PACKAGE+".LumiLiveBridge.rawInline(element);\n        try {")
+    lb=edit_once(lb,"Live live = App.gson().fromJson(element, Live.class);",
+        "Live live = App.gson().fromJson(element, Live.class);\n            live.lumiRawInline=lumiInline;\n            live.lumiRawRemoteRestricted="+PACKAGE+".LumiLiveBridge.rawRestricted(element,true);\n            if(lumiInline)"+PACKAGE+".LumiLiveBridge.retainRawGroups(element.getAsJsonObject().get(\"groups\"),live.getGroups());")
+    lb=edit_once(lb,"return live.trans();\n        } catch (Exception e) {\n            return new Live();",
+        "return live.trans();\n        } catch (Exception e) {\n            Live failed=new Live();failed.lumiRawInline=lumiInline;failed.lumiRawRemoteRestricted=true;return failed;")
+    planned[liveBean]=lb
     # Remote dynamic live uses only text already returned by an approved loaded
     # plugin and parsed on a clone; no separate HTTP retrieval or favorite injection.
     parser=file("app/src/main/java/com/fongmi/android/tv/api/parser/LiveParser.java")
@@ -122,8 +142,10 @@ def prepare(root, check=False):
     lp=edit_once(lp,marker,"""    public static void lumiBoundedText(Live live,String value) throws Exception {
         """+PACKAGE+""".LumiLiveBridge.checkText(value);
         if(!live.getGroups().isEmpty())throw new IllegalArgumentException("Live clone not empty");
-        if(Json.isArray(value))json(live,value);
-        else text(live,value);
+        if(value.trim().startsWith("[")||value.trim().startsWith("{")){
+            if(!Json.isArray(value))throw new IllegalArgumentException("Invalid live group array");
+            json(live,value);
+        }else text(live,value);
     }
 """+marker)
     planned[parser]=lp

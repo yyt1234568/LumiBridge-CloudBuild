@@ -2,6 +2,8 @@
 package com.fongmi.android.tv.server.process;
 import com.google.gson.*;
 import com.fongmi.android.tv.api.config.VodConfig;
+import com.fongmi.android.tv.bean.Group;
+import com.fongmi.android.tv.bean.Live;
 import com.fongmi.android.tv.source.SourceManager;
 import fi.iki.elonen.NanoHTTPD;
 import fi.iki.elonen.NanoHTTPD.*;
@@ -106,6 +108,7 @@ public final class BridgeContract{
         SourceManager.failReload=true;
         try{request(Method.POST,path+"reload",failing.toString());expect(status==409&&current.equals(VodConfig.getUrl())&&LumiTrust.auth(token),"failed reload preserves existing active source and pairing");}
         finally{SourceManager.failReload=false;}
+        protectedGroups(token);
         dynamicLive(token,legacyToken);
         JsonObject signedBeforeRevoke=signed(key,token,nonce(token),u);
         LumiTrust.revoke(id);
@@ -124,6 +127,51 @@ public final class BridgeContract{
         java.lang.reflect.Field map=LumiTrust.class.getDeclaredField("pending");map.setAccessible(true);((Map<?,?>)map.get(null)).clear();
         expect(!LumiTrust.auth(unfinished),"unfinished pairing cannot survive restart as legacy");
         clock.setLong(null,old);
+    }
+    private static JsonElement liveJson(String raw){return new JsonParser().parse(raw);}
+    private JsonArray protectedFixture(String raw)throws Exception{
+        com.fongmi.android.tv.api.config.LiveConfig.fixtureLives=Collections.singletonList(Live.objectFrom(liveJson(raw),"fixture.jar"));
+        return LumiSources.lives(com.fongmi.android.tv.api.config.LiveConfig.get());
+    }
+    private void protectedGroups(String token)throws Exception{
+        String path="/lumi/"+token+"/";
+        JsonObject caps=request(Method.GET,path+"config","").getAsJsonObject("bridgeCapabilities");
+        expect(caps.get("version").getAsInt()==27&&caps.get("protectedGroupFiltering").isJsonPrimitive()&&caps.get("protectedGroupFiltering").getAsBoolean(),"authenticated 27 explicitly advertises effective protectedGroupFiltering");
+        expect(!LumiLiveBridge.rawRestricted(liveJson("{}"),false)&&!LumiLiveBridge.rawRestricted(liveJson("{\"hidden\":false,\"pass\":\"\"}"),false),"explicit public raw group and absent flags");
+        for(String raw:Arrays.asList("{\"hidden\":true}","{\"hidden\":0}","{\"hidden\":\"false\"}","{\"hidden\":null}","{\"hidden\":[]}","{\"pass\":0}","{\"pass\":false}","{\"pass\":null}","{\"pass\":{}}","{\"pass\":\"private-password\"}","null","[]"))
+            expect(LumiLiveBridge.rawRestricted(liveJson(raw),false),"malformed/nonempty raw hidden/pass fails closed");
+        expect(!LumiLiveBridge.rawInline(liveJson("{\"groups\":[]}"))&&LumiLiveBridge.rawInline(liveJson("{\"groups\":null}"))&&LumiLiveBridge.rawInline(liveJson("{\"groups\":[null]}")),"actual inline declaration distinct from legitimate empty placeholder");
+        Group misplaced=new Group(false);LumiLiveBridge.retainRawGroups(liveJson("[]"),Collections.singletonList(misplaced));expect(misplaced.lumiRemoteRestricted(),"raw-to-model mismatch never grants public groups");
+        String open="{\"name\":\"public\",\"hidden\":false,\"pass\":\"\",\"channel\":[{}]}";
+        String hidden="{\"name\":\"private-hidden-label\",\"hidden\":true,\"channel\":[{}]}";
+        String locked="{\"name\":\"private-pass-label\",\"pass\":\"private-password\",\"channel\":[{}]}";
+        String fallback="https://fixture.invalid/fallback";
+        try{
+            String prefix="{\"name\":\"inline\",\"url\":\""+fallback+"\",\"groups\":";
+            expect(protectedFixture(prefix+"["+hidden+"]}").size()==0,"all raw hidden groups cannot export fallback URL");
+            expect(protectedFixture(prefix+"["+locked+"]}").size()==0,"all password groups cannot export fallback URL");
+            expect(protectedFixture(prefix+"[null]}").size()==0&&protectedFixture(prefix+"null}").size()==0&&protectedFixture(prefix+"{}}").size()==0,"null/malformed array cannot export fallback URL");
+            expect(protectedFixture(prefix+"[1]}").size()==0,"non-object raw group cannot export fallback URL");
+            JsonArray mixed=protectedFixture(prefix+"["+hidden+","+open+","+locked+"]}");
+            JsonObject m=mixed.get(0).getAsJsonObject();
+            expect(mixed.size()==1&&m.getAsJsonArray("groups").size()==1&&!m.has("url")&&!m.has("bridgeLiveId")&&!m.toString().contains("private-")&&!m.toString().contains(fallback),"mixed groups export only genuinely public entries and no raw fallback/password");
+            JsonObject allPublic=protectedFixture(prefix+"["+open+"]}").get(0).getAsJsonObject();
+            expect(allPublic.getAsJsonArray("groups").size()==1&&!allPublic.has("url"),"ordinary public inline group remains playable through its channel");
+            JsonObject urlOnly=protectedFixture("{\"name\":\"direct\",\"url\":\""+fallback+"\"}").get(0).getAsJsonObject();
+            expect(fallback.equals(urlOnly.get("url").getAsString())&&!urlOnly.has("groups"),"pure legitimate direct URL preserved exactly");
+            expect(fallback.equals(protectedFixture(prefix+"[]}").get(0).getAsJsonObject().get("url").getAsString()),"valid empty groups placeholder remains a pure direct source");
+            expect(protectedFixture("{\"url\":\""+fallback+"\",\"channels\":[{\"hidden\":true}]}").size()==0&&protectedFixture("{\"url\":\""+fallback+"\",\"channel\":null}").size()==0,"non-native inline channel aliases cannot become unrestricted fallback URLs");
+            expect(fallback.equals(protectedFixture("{\"url\":\""+fallback+"\",\"channels\":[]}").get(0).getAsJsonObject().get("url").getAsString()),"valid empty direct channel placeholder retains legitimate URL");
+            expect(protectedFixture("{\"url\":\""+fallback+"\",\"hidden\":true}").size()==0&&protectedFixture("{\"url\":\""+fallback+"\",\"pass\":true}").size()==0,"raw hidden source or native pass override cannot expose direct URL");
+            String dynamic="{\"api\":\"csp_fixture\",\"url\":\""+fallback+"\",\"groups\":";
+            expect(protectedFixture(dynamic+"["+hidden+"]}").size()==0,"all-hidden inline dynamic source not advertised as alias");
+            Live blocked=com.fongmi.android.tv.api.config.LiveConfig.fixtureLives.get(0);String source=LumiTrust.enc(LumiTrust.hash(VodConfig.getUrl())),id=LumiLiveBridge.id(source,0,blocked);
+            try{LumiLiveBridge.declared(source,id);throw new AssertionError("forged hidden dynamic alias accepted");}catch(IOException denied){expect("live_scope_changed".equals(LumiSources.pluginError(denied)),"guessed alias for hidden declaration is rejected");}
+            JsonObject dynamicMixed=protectedFixture(dynamic+"["+locked+","+open+"]}").get(0).getAsJsonObject();
+            expect(dynamicMixed.getAsJsonArray("groups").size()==1&&!dynamicMixed.has("bridgeLiveId")&&!dynamicMixed.has("url"),"mixed inline plugin exports only public embedded group, never dynamic fallback");
+            JsonObject dynamicOnly=protectedFixture("{\"api\":\"csp_fixture\",\"url\":\""+fallback+"\"}").get(0).getAsJsonObject();
+            expect(dynamicOnly.get("bridgeDynamic").getAsBoolean()&&dynamicOnly.has("bridgeLiveId")&&dynamicOnly.get("url").getAsString().startsWith("./s-live-v2-"),"legitimate on-demand dynamic source without inline groups preserved");
+        }finally{com.fongmi.android.tv.api.config.LiveConfig.fixtureLives=null;}
     }
     private void dynamicLive(String token,String legacy)throws Exception{
         java.util.concurrent.CountDownLatch entered=new java.util.concurrent.CountDownLatch(1),release=new java.util.concurrent.CountDownLatch(1);
@@ -176,8 +224,19 @@ public final class BridgeContract{
             expect(status==409&&com.fongmi.android.tv.api.LiveApi.lastLine==1,"DRM refused before actual extractor");
             params.put("channel",interaction.get("bridgeChannelId").getAsString());request(Method.GET,route,"");expect(status==409,"interactive live requires Android user operation");
             params.put("channel",normal.get("bridgeChannelId").getAsString());params.put("line","2");request(Method.GET,route,"");expect(status==409,"unknown live line refused");
-            params.put("line","0");LumiSources.clearGrants();request(Method.GET,route,"");expect(status==409,"stale snapshot cannot play after source/grant reset");
-        }finally{params.clear();com.fongmi.android.tv.api.config.LiveConfig.override=null;com.fongmi.android.tv.api.config.LiveConfig.dynamic=false;com.fongmi.android.tv.api.loader.BaseLoader.hash=priorHash;LumiSources.clearGrants();}
+            params.clear();
+            com.github.catvod.crawler.Spider.payload="[{\"name\":\"private-hidden-fixture\",\"hidden\":true,\"channel\":[{}]}]";
+            JsonObject hiddenResult=request(Method.GET,route,"");
+            expect(status==409&&!hiddenResult.has("groups")&&!hiddenResult.toString().contains("private-hidden-fixture"),"all raw hidden dynamic JSON groups fail closed without manifest");
+            String priorQuery=rawQuery;rawQuery="file=scoped-live";
+            try{expect(!LumiSources.upstreamAllowed(session(Method.GET,""),"/proxy"),"failed protected refresh revokes old exact proxy grant");}finally{rawQuery=priorQuery;LumiSources.clearProxyContext();}
+            params.put("channel",normal.get("bridgeChannelId").getAsString());params.put("line","0");
+            request(Method.GET,route,"");expect(status==409,"failed protected refresh invalidates old channel IDs");
+            params.clear();com.github.catvod.crawler.Spider.payload="[{\"name\":\"public-fixture\",\"hidden\":false,\"channel\":[{}]},{\"name\":\"private-fixture\",\"pass\":\"password-fixture\",\"channel\":[{}]},{\"name\":\"hidden-bool-fixture\",\"hidden\":true,\"channel\":[{}]}]";
+            JsonObject filtered=request(Method.GET,route,"");
+            expect(status==200&&filtered.getAsJsonArray("groups").size()==1&&!filtered.toString().contains("private-fixture")&&!filtered.toString().contains("password-fixture")&&!filtered.toString().contains("hidden-bool-fixture"),"mixed dynamic JSON uses the same raw pass/hidden policy");
+            params.put("line","0");params.put("channel",normal.get("bridgeChannelId").getAsString());LumiSources.clearGrants();request(Method.GET,route,"");expect(status==409,"stale snapshot cannot play after source/grant reset");
+        }finally{params.clear();com.github.catvod.crawler.Spider.payload="# synthetic";com.fongmi.android.tv.api.config.LiveConfig.override=null;com.fongmi.android.tv.api.config.LiveConfig.dynamic=false;com.fongmi.android.tv.api.loader.BaseLoader.hash=priorHash;LumiSources.clearGrants();}
     }
     private void transportEvidence()throws Exception{
         // Public synthetic certificate generated offline. No network and no corresponding private key in the package.
@@ -601,7 +660,7 @@ public final class BridgeContract{
         JsonObject cleaned=LumiSources.playbackHeaders(injected);expect(cleaned.entrySet().size()==1&&cleaned.get("Accept-Language").getAsString().equals("fr"),"injected oversized duplicate header inputs fail safely");
         // v24 parser manifest, quality selection, actual card metadata and explicit refusal boundaries.
         JsonObject capability=cfg.getAsJsonObject("bridgeCapabilities");
-        expect(capability.get("version").getAsInt()==26&&capability.get("multiQuality").getAsBoolean()&&!capability.get("webParser").getAsBoolean(),"truthful parser/media capability contract");
+        expect(capability.get("version").getAsInt()==27&&capability.get("protectedGroupFiltering").getAsBoolean()&&capability.get("multiQuality").getAsBoolean()&&!capability.get("webParser").getAsBoolean(),"truthful parser/media capability contract");
         JsonArray parsers=cfg.getAsJsonArray("parses");expect(parsers.size()==5,"all official parser types represented");
         for(JsonElement e:parsers){JsonObject parser=e.getAsJsonObject();expect(parser.get("bridgeParserId").getAsString().matches("[A-Za-z0-9_-]{43}")&&!parser.has("url")&&!parser.has("header"),"source-bound parser id without address or authentication");}
         String webParser=parsers.get(0).getAsJsonObject().get("bridgeParserId").getAsString();

@@ -1,4 +1,4 @@
-# LumiBridge 0.7.1（Build 26）：安卓电视解析节点
+# LumiBridge 0.7.2（Build 27）：安卓电视解析节点
 
 本目录是 [LuckyWDGS/YingShiCang](https://github.com/LuckyWDGS/YingShiCang) 的 **独立 TV 安装包源码补丁**，不是原版 APK 自带的服务。包名 `com.lumi.bridge.tv`，Java 命名空间保持上游兼容。不会覆盖原影视仓，不需要 Google 服务、root 或实体 Apple TV。针对可安装兼容 Android APK 的 ARM 电视或电视盒子；电视品牌名称本身不代表其系统开放 APK 或一定允许后台运行。
 
@@ -165,3 +165,9 @@ JSON 中包含回环 URL 的字段统一把本机 `127.0.0.1` / `localhost` 的�
 - 真实上游 Result.needParse 与 isUseParse 双判定：配置 flags 命中且 playUrl 空、配置有解析器时，即使 parse/jx=0 也要求解析。状态 parse=1、固定 parseReason、当前 source 的 parserCandidateIds；没有用户明确选择时不返回未解析媒体URL/头。指定 parse:name / json:URL 只允许确实匹配已配置候选；不向电视暴露未配置的解析器地址。
 - 解析器真实返回的 danmaku 字段按官方 DanmakuAdapter 的 URL字符串、JSON数组/数组字符串处理；与原 Result 候选按实际 URL 合并，行 origin 与 origins 保留来源。外部解析输出不接受显式私网/本地地址，不向未配置陌生服务自动发送标题，也不转交媒体原 Cookie。DNS域名本身的解析地址没有额外绑定验证；安全声明不等于完整SSRF防护。
 - Android 逐方法独立矩阵在相邻审核目录，29 个上游实际核心类、716个公共方法/重载定位。它不把每个 Android setter、Parcel 或内部生命周期函数冒充需外发的用户功能。实体设备、外部源和未支持条件由独立验收报告记录。
+
+### 0.7.2（Build 27）：直播分组保护
+
+- 固定上游 Group/Live JSON 在 Gson 投影前保留原始 hidden/pass 和显式 groups 声明的远端限制布尔状态，不修改或导出密码。hidden 只接受真正布尔 false，group pass 只接受空字符串为公开；畸形、数值、null 或不匹配保守拒绝。
+- 已声明或已加载的内联分组经保护过滤后，只导出公开组，不回退原直播地址或动态别名；完全过滤、畸形源不出现在可请求列表。纯合法 HTTP(S) 地址的公开源保持原行为。动态插件 JSON 同样执行保护判断，刷新撤销该配对设备/源/声明旧频道快照与已签发媒体授权；不影响其它配对或本机原始数据。
+- 未获得密码组、DRM、交互或未知插件权限不绕过；在原生安卓端使用合法用户交互。Build 27 仍需独立实体设备验证。

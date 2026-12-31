@@ -68,17 +68,44 @@ public String getName(){return name;}public String getUrl(){return url;}public I
 public String extUrl(){return url;}public HashMap<String,String> mixMap(){HashMap<String,String> m=new HashMap<>();m.put("url",url);return m;}
 public static class Ext{public List<String> flags=new ArrayList<>();public Map<String,String> header=new LinkedHashMap<>();public List<String> getFlag(){return flags;}}}'''
         stubs[TV+"bean.Live"]=r'''import java.util.*;public class Live{
-public boolean dynamic,pass;public List<Group> groups=new ArrayList<>();public Live(){this(false);}public Live(boolean d){dynamic=d;if(!dynamic)groups.addAll(Arrays.asList(new Group(false),new Group(true),new Group(false,true)));}
-public static Live objectFrom(com.google.gson.JsonElement data,String jar){return new Live(data.getAsJsonObject().get("dynamic").getAsBoolean());}
-public String getName(){return dynamic?"动态直播":"公开直播";}public String getUrl(){return dynamic?"https://fixture.invalid/live-input":"";}public String getApi(){return dynamic?"csp_LiveFixture":"";}public String getExt(){return dynamic?"private-fixture-ext":"";}public String getJar(){return dynamic?"fixture.jar":"";}public String getUa(){return "";}public String getReferer(){return "";}public String getOrigin(){return "";}public String getEpg(){return "";}public String getTimeZone(){return "Asia/Shanghai";}
+public boolean dynamic,pass;public transient boolean rawInline,rawRestricted;public String overrideUrl,overrideName;public List<Group> groups=new ArrayList<>();public Live(){this(false);}public Live(boolean d){dynamic=d;if(!dynamic)groups.addAll(Arrays.asList(new Group(false),new Group(true),new Group(false,true)));}
+public static Live objectFrom(com.google.gson.JsonElement data,String jar){
+ boolean inline=com.fongmi.android.tv.server.process.LumiLiveBridge.rawInline(data);
+ try{
+  com.google.gson.JsonObject row=data.getAsJsonObject();
+  boolean d=row.has("dynamic")?row.get("dynamic").getAsBoolean():row.has("api")&&!row.get("api").getAsString().isEmpty();
+  Live live=new Live(d);live.groups.clear();live.rawInline=inline;live.rawRestricted=com.fongmi.android.tv.server.process.LumiLiveBridge.rawRestricted(data,true);
+  if(row.has("url"))live.overrideUrl=row.get("url").getAsString();else if(row.has("overrideUrl"))live.overrideUrl=row.get("overrideUrl").getAsString();
+  if(row.has("name"))live.overrideName=row.get("name").getAsString();
+  if(row.has("groups")&&!row.get("groups").isJsonNull())live.groups=Group.arrayFrom(row.get("groups").toString());
+  if(inline)com.fongmi.android.tv.server.process.LumiLiveBridge.retainRawGroups(row.get("groups"),live.groups);
+  return live;
+ }catch(RuntimeException failed){Live live=new Live(false);live.groups.clear();live.rawInline=inline;live.rawRestricted=true;return live;}
+}
+public boolean lumiInlineDeclared(){return rawInline;}public boolean lumiRemoteRestricted(){return rawRestricted||isPass();}
+public String getName(){return overrideName!=null?overrideName:dynamic?"动态直播":"公开直播";}public String getUrl(){return overrideUrl!=null?overrideUrl:dynamic?"https://fixture.invalid/live-input":"";}public String getApi(){return dynamic?"csp_LiveFixture":"";}public String getExt(){return dynamic?"private-fixture-ext":"";}public String getJar(){return dynamic?"fixture.jar":"";}public String getUa(){return "";}public String getReferer(){return "";}public String getOrigin(){return "";}public String getEpg(){return "";}public String getTimeZone(){return "Asia/Shanghai";}
 public Map<String,String> getHeader(){return null;}public Catchup getCatchup(){return null;}public List<Group> getGroups(){return groups;}public boolean isPass(){return pass;}public void setPass(boolean b){pass=b;}
 }'''
         stubs[TV+"bean.Group"]=r'''import java.util.*;public class Group{
-boolean locked,keep;List<Channel> channels;
+boolean locked,keep;transient boolean rawRestricted;List<Channel> channels;String name="local";
 public Group(boolean b){this(b,false);}public Group(boolean b,boolean k){this(b,k,Collections.singletonList(new Channel()));}
 public Group(boolean b,boolean k,List<Channel> c){locked=b;keep=k;channels=c;}
 public boolean isKeep(){return keep;}public boolean isHidden(){return locked;}
-public List<Channel> getChannel(){return channels;}public String getName(){return "local";}public String getPass(){return locked?"protected":"";}
+public void lumiRestrictRemote(){rawRestricted=true;}public boolean lumiRemoteRestricted(){return rawRestricted||isHidden()||!getPass().isEmpty();}
+public static List<Group> arrayFrom(String text){
+ com.google.gson.JsonArray raw=new com.google.gson.JsonParser().parse(text).getAsJsonArray();List<Group> out=new ArrayList<>();
+ for(com.google.gson.JsonElement e:raw){
+  if(e.isJsonNull()){out.add(null);continue;}
+  com.google.gson.JsonObject o=e.getAsJsonObject();
+  com.google.gson.JsonElement pass=o.get("pass");boolean locked=pass!=null&&pass.isJsonPrimitive()&&!pass.getAsString().isEmpty();
+  Group group=new Group(locked,false,new ArrayList<>());
+  if(o.has("name"))group.name=o.get("name").getAsString();
+  if(o.has("channel")&&!o.get("channel").isJsonNull())for(com.google.gson.JsonElement c:o.getAsJsonArray("channel"))if(c.isJsonObject())group.channels.add(new Channel());
+  out.add(group);
+ }
+ com.fongmi.android.tv.server.process.LumiLiveBridge.retainRawGroups(text,out);return out;
+}
+public List<Channel> getChannel(){return channels;}public String getName(){return name;}public String getPass(){return locked?"protected":"";}
 }'''
         stubs[TV+"bean.Channel"]=r'''import java.util.*;public class Channel{
 public boolean dynamic,drm,interactive;public int index;
@@ -93,9 +120,9 @@ public String getCurrent(){return getUrls().get(index);}public void setIndex(int
 }'''
         stubs[TV+"api.config.VodConfig"]='''import java.util.*;import com.fongmi.android.tv.bean.*;public class VodConfig{static VodConfig v=new VodConfig();public static VodConfig get(){return v;}public static boolean empty=false;public static int restores;public static long revision=0;public static long getDiscoveryRevision(){return revision;}public static String url="https://fixtures.example/one";public VodConfig init(){return this;}public VodConfig preferSaved(){return this;}public void load(com.fongmi.android.tv.impl.Callback c){restores++;empty=false;c.success();}public static String getUrl(){return url;}public List<Site> getSites(){return empty?Collections.emptyList():Arrays.asList(null,new Site());}public static List<String> flags=new ArrayList<>();public static List<Parse> parsers=new ArrayList<>(Arrays.asList(new Parse(0,"网页解析","https://web.invalid/?url="),new Parse(1,"JSON解析","https://parser.invalid/jx?url="),new Parse(2,"扩展解析","Fixture"),new Parse(3,"混合解析","Fixture"),new Parse(4,"神解析","")));public List<Parse> getParses(){return parsers;}public List<Parse> getParses(int type,String flag){List<Parse> result=new ArrayList<>();for(Parse p:parsers)if(p.getType()==type)result.add(p);return result;}public List<Rule> getRules(){return Collections.emptyList();}}'''
         stubs[TV+"api.loader.BaseLoader"]=r'''import java.util.*;public class BaseLoader{public static String hash,lastJar,lastParser,lastFlag;public static int liveProxyCalls;public Object[] lumiLiveProxyFor(String name,String api,String ext,String jar,Map<String,String> params){lastJar=jar;liveProxyCalls++;return new Object[]{"fixture-live-proxy"};}static final BaseLoader b=new BaseLoader();public static BaseLoader get(){return b;}public String loadedHash(String j){return hash;}public com.github.catvod.crawler.Spider lumiLoadedLiveSpider(String name,String api,String ext,String jar){lastJar=jar;if(hash==null)throw new AssertionError("unloaded");return new com.github.catvod.crawler.Spider();}public org.json.JSONObject lumiJsonExtFor(String jar,String parser,LinkedHashMap<String,String> jxs,String web){lastJar=jar;lastParser=parser;return new org.json.JSONObject("{\"url\":\"https://media.invalid/parser.mp4\",\"danmaku\":[{\"name\":\"parser candidate\",\"url\":\"https://comments.invalid/c\"},{\"name\":\"duplicate\",\"url\":\"https://comments.invalid/a\"},{\"name\":\"private\",\"url\":\"http://127.0.0.1/proxy\"}]}");}public org.json.JSONObject lumiJsonExtMixFor(String jar,String flag,String parser,String name,LinkedHashMap<String,HashMap<String,String>> jxs,String web){lastJar=jar;lastParser=parser;lastFlag=flag;return new org.json.JSONObject("{\"url\":\"https://media.invalid/mix.mp4\"}");}}'''
-        stubs[TV+"api.config.LiveConfig"]=r'''import java.util.*;import com.fongmi.android.tv.bean.Live;public class LiveConfig{public static String override;public static boolean dynamic;public static LiveConfig get(){return new LiveConfig();}public static String getUrl(){return override==null?VodConfig.getUrl():override;}public List<Live> getLives(){return dynamic?Arrays.asList(new Live(),new Live(true)):Collections.singletonList(new Live());}}'''
-        stubs["com.github.catvod.crawler.Spider"]='public class Spider{public static String lastLive;public String liveContent(String url){lastLive=url;return "# synthetic";}}'
-        stubs[TV+"api.parser.LiveParser"]='import java.util.*;import com.fongmi.android.tv.bean.*;public class LiveParser{public static void lumiBoundedText(Live live,String txt)throws Exception{com.fongmi.android.tv.server.process.LumiLiveBridge.checkText(txt);live.getGroups().add(new Group(false,false,Arrays.asList(new Channel(true,false,false),new Channel(true,true,false),new Channel(true,false,true))));live.getGroups().add(new Group(true));live.getGroups().add(new Group(false,true));}}'
+        stubs[TV+"api.config.LiveConfig"]=r'''import java.util.*;import com.fongmi.android.tv.bean.Live;public class LiveConfig{public static String override;public static boolean dynamic;public static List<Live> fixtureLives;public static LiveConfig get(){return new LiveConfig();}public static String getUrl(){return override==null?VodConfig.getUrl():override;}public List<Live> getLives(){return fixtureLives!=null?fixtureLives:dynamic?Arrays.asList(new Live(),new Live(true)):Collections.singletonList(new Live());}}'''
+        stubs["com.github.catvod.crawler.Spider"]='public class Spider{public static String lastLive,payload="# synthetic";public String liveContent(String url){lastLive=url;return payload;}}'
+        stubs[TV+"api.parser.LiveParser"]='import java.util.*;import com.fongmi.android.tv.bean.*;public class LiveParser{public static void lumiBoundedText(Live live,String txt)throws Exception{com.fongmi.android.tv.server.process.LumiLiveBridge.checkText(txt);if(txt.trim().startsWith("[")||txt.trim().startsWith("{")){live.getGroups().addAll(Group.arrayFrom(txt));return;}live.getGroups().add(new Group(false,false,Arrays.asList(new Channel(true,false,false),new Channel(true,true,false),new Channel(true,false,true))));live.getGroups().add(new Group(true));live.getGroups().add(new Group(false,true));}}'
         stubs[TV+"api.LiveApi"]='import java.util.*;import com.fongmi.android.tv.bean.*;public class LiveApi{public static int lastLine=-1;public static Result getUrl(Channel ch){lastLine=ch.index;Result r=new Result("{}");r.url.values=new ArrayList<>();r.url.values.add(new Value("line",ch.getCurrent()));return r;}}'
         stubs[TV+"source.SourceManager"]='''import com.fongmi.android.tv.bean.Config;import com.fongmi.android.tv.impl.Callback;public class SourceManager {public static int changes=0,reloads=0;public static boolean failReload;public static String lastSavedURL;public static boolean busy(){return false;}public static Config save(String name,String url){lastSavedURL=url;return new Config();}public static void reload(Config conf,Callback c){reloads++;if(failReload){c.error("fixture-failed");return;}activate(conf,c);}public static void activate(Config conf,Callback c){if(!Boolean.TRUE.equals(com.fongmi.android.tv.App.onMain.get()))throw new AssertionError("not main");changes++;com.fongmi.android.tv.server.process.LumiTrace.associate(com.fongmi.android.tv.api.config.VodConfig.get());c.start();
 try(com.fongmi.android.tv.server.process.LumiTrace.Scope sc=com.fongmi.android.tv.server.process.LumiTrace.config(com.fongmi.android.tv.api.config.VodConfig.get())){
