@@ -57,7 +57,7 @@ public List<Danmaku> getDanmaku(){return commentOverrides!=null?commentOverrides
         stubs[TV+"bean.Drm"]='public class Drm{}'
         stubs["org.json.JSONObject"]='public class JSONObject{String value;public JSONObject(String x){value=x;}public String toString(){return value;}}'
         stubs[TV+"bean.Flag"]='import java.util.*;public class Flag{String flag,show;List<Episode> episodes;public Flag(String f,String n,List<Episode> e){flag=f;show=n;episodes=e;}public String getFlag(){return flag;}public String getShow(){return show;}public List<Episode> getEpisodes(){return episodes;}}'
-        stubs[TV+"bean.Episode"]='public class Episode{String name,url;public Episode(String n,String u){name=n;url=u;}public String getName(){return name;}public String getUrl(){return url;}}'
+        stubs[TV+"bean.Episode"]='public class Episode{String name,desc,url;public Episode(String n,String u){this(n,"",u);}public Episode(String n,String d,String u){name=n;desc=d;url=u;}public String getName(){return name;}public String getDesc(){return desc==null?"":desc;}public String getUrl(){return url;}}'
         for cname in ["Config","Catchup"]:stubs[TV+"bean."+cname]="public class "+cname+"{}"
         stubs[TV+"bean.Danmaku"]='public class Danmaku{String name,url;public Danmaku(String n,String u){name=n;url=u;}public String getName(){return name;}public String getUrl(){return url;}public boolean isNamed(){return !name.contains("://");}}'
         stubs[TV+"bean.Rule"]='import java.util.*;public class Rule{public String getName(){return "ad";}'+''.join('public List<String> get'+x+'(){return Collections.emptyList();}' for x in ['Hosts','Regex','Exclude','Script'])+'}'
@@ -133,7 +133,8 @@ public static Result detailContent(String k,String id){
 com.google.gson.JsonObject row=new com.google.gson.JsonObject();
 row.addProperty("vod_id",DETAIL_VOD_ID);row.addProperty("vod_name","Fixture VOD");row.addProperty("vod_pic","http://127.0.0.1:9978/proxy?file=poster");row.addProperty("vod_play_from","  old  ");row.addProperty("vod_play_url","旧$http://127.0.0.1:9978/different");
 com.google.gson.JsonArray array=new com.google.gson.JsonArray();array.add(row);com.google.gson.JsonObject item=new com.google.gson.JsonObject();item.add("list",array);
-List<Flag> flags=id.equals("fixture-empty")?Collections.emptyList():Collections.singletonList(new Flag(DETAIL_FLAG,"线路展示名",Collections.singletonList(new Episode("第1集",DETAIL_ID))));
+List<Episode> episodes=id.equals("fixture-desc")?Arrays.asList(new Episode("第1集","1080p · 42分钟",DETAIL_ID),new Episode("第2集","", " fixture-empty-desc "),new Episode("第3集","https://private.invalid/path?token=fixture"," fixture-url-desc "),new Episode("第4集","desc"+(char)0x202e," fixture-format-desc "),new Episode("第5集","desc"+(char)1," fixture-control-desc "),new Episode("第6集",String.join("",Collections.nCopies(257,"x"))," fixture-long-desc "),new Episode("第7集","www.private.invalid"," fixture-host-desc "),new Episode("第8集","desc"+(char)0x2028," fixture-line-desc ")):Collections.singletonList(new Episode("第1集",DETAIL_ID));
+List<Flag> flags=id.equals("fixture-empty")?Collections.emptyList():Collections.singletonList(new Flag(DETAIL_FLAG,"线路展示名",episodes));
 if(id.equals("fixture-action"))row.addProperty("action","<private executable fixture>");
 return new Result(item.toString(),Collections.singletonList(new Vod(flags,id.equals("fixture-folder"),id.equals("fixture-action"))));}
 public static Result searchContent(Site s,String term,boolean quick,String page){lastQuick=quick;return new Result("{}");}}'''

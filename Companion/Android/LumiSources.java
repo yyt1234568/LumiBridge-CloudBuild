@@ -202,7 +202,14 @@ public final class LumiSources implements Process {
                 if(flag.getEpisodes()!=null)for(Episode episode:flag.getEpisodes()){
                     if(episode==null||++total>8192)throw new IOException("Bridge detail bound");
                     String title=episode.getName(),id=episode.getUrl();bounded(title,8192);bounded(id,32768);
-                    JsonObject entry=new JsonObject();entry.addProperty("name",title);entry.addProperty("id",id);episodes.add(entry);
+                    JsonObject entry=new JsonObject();entry.addProperty("name",title);entry.addProperty("id",id);
+                    // The official EpisodeAdapter presents the provider description independently of its name.
+                    // Treat it as optional display text only; never alter the playback name or opaque URL/ID.
+                    String desc=LumiMediaContract.label(episode.getDesc(),"",256);
+                    if(!desc.isEmpty()&&!desc.codePoints().anyMatch(cp->Character.getType(cp)==Character.FORMAT
+                            ||Character.getType(cp)==Character.LINE_SEPARATOR||Character.getType(cp)==Character.PARAGRAPH_SEPARATOR)
+                            &&!desc.toLowerCase(Locale.ROOT).contains("www."))entry.addProperty("desc",desc);
+                    episodes.add(entry);
                 }
                 line.add("episodes",episodes);lines.add(line);
             }

@@ -708,6 +708,16 @@ public final class BridgeContract{
         expect(episode.get("id").getAsString().equals(com.fongmi.android.tv.api.SiteApi.DETAIL_ID),"opaque exact episode ID including local-like string and surrounding spaces");
         expect(suppliedVod.get("vod_id").getAsString().equals(com.fongmi.android.tv.api.SiteApi.DETAIL_VOD_ID)&&suppliedVod.get("vod_play_url").getAsString().contains("127.0.0.1:9978"),"original opaque IDs and legacy playlist never rewritten");
         expect(suppliedVod.get("vod_pic").getAsString().equals("http://"+host+"/proxy?file=poster"),"actual poster URL rewritten");
+        expect(!episode.has("desc"),"empty official episode description omitted");
+        params.put("ids","fixture-desc");
+        JsonArray described=request(Method.GET,site,"").getAsJsonArray("list").get(0).getAsJsonObject().getAsJsonArray("bridge_lines").get(0).getAsJsonObject().getAsJsonArray("episodes");
+        expect(status==200&&described.size()==8,"official description fixtures remain distinct episodes");
+        JsonObject firstDescription=described.get(0).getAsJsonObject();
+        expect("1080p · 42分钟".equals(firstDescription.get("desc").getAsString())&&"第1集".equals(firstDescription.get("name").getAsString())&&com.fongmi.android.tv.api.SiteApi.DETAIL_ID.equals(firstDescription.get("id").getAsString()),"actual independent episode description retains exact name and opaque ID");
+        expect(!described.get(1).getAsJsonObject().has("desc")&&" fixture-empty-desc ".equals(described.get(1).getAsJsonObject().get("id").getAsString()),"empty description cannot remove or modify the episode");
+        expect(!described.get(2).getAsJsonObject().has("desc")&&!described.get(6).getAsJsonObject().has("desc"),"URL/query/hostname descriptions withheld");
+        expect(!described.get(3).getAsJsonObject().has("desc")&&!described.get(4).getAsJsonObject().has("desc")&&!described.get(7).getAsJsonObject().has("desc"),"format, control and line separator descriptions withheld");
+        expect(!described.get(5).getAsJsonObject().has("desc")&&" fixture-long-desc ".equals(described.get(5).getAsJsonObject().get("id").getAsString()),"oversize description withheld without changing ID");
         params.put("ids","fixture-empty");expect(request(Method.GET,site,"").getAsJsonArray("list").get(0).getAsJsonObject().getAsJsonArray("bridge_lines").size()==0,"actual empty prepared lines authoritative");
         String source=cfg.get("sourceId").getAsString(),bare=path+"s-"+LumiSources.label("fixture");
         params.clear();params.put("play",episode.get("id").getAsString());params.put("flag",line.get("flag").getAsString());params.put("source",source);
