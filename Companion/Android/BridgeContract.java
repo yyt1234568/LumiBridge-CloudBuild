@@ -6,7 +6,6 @@ import com.fongmi.android.tv.source.SourceManager;
 import fi.iki.elonen.NanoHTTPD;
 import fi.iki.elonen.NanoHTTPD.*;
 import java.io.*;
-import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -43,10 +42,33 @@ public final class BridgeContract{
         JsonArray liveGroups=cfg.getAsJsonArray("lives").get(0).getAsJsonObject().getAsJsonArray("groups");expect(liveGroups.size()==1,"protected group not published");expect(liveGroups.get(0).getAsJsonObject().getAsJsonArray("channels").get(0).getAsJsonObject().getAsJsonArray("urls").size()==1,"inline playable channel");
         JsonObject row=cfg.getAsJsonArray("sites").get(0).getAsJsonObject();expect(row.get("type").getAsInt()==4,"type 3 -> 4");
         String site=path+row.get("api").getAsString().substring(2);
-        params.put("t","1");params.put("ext","");expect(request(Method.GET,site,"").get("filters").getAsInt()==0,"empty ext");
+        LumiSources.SLOTS.acquire(5);
+        try {
+            expect(request(Method.GET,path+"status","").get("online").getAsBoolean(),"status stays responsive while plugins occupy all site slots");
+        } finally {
+            LumiSources.SLOTS.release(5);
+        }
+        expect(LumiSources.pluginError(new IllegalStateException("private", new UnsatisfiedLinkError("hidden"))).equals("plugin_native"),"sanitize native plugin failure");
+        expect(LumiSources.pluginError(new IllegalStateException("private", new java.net.UnknownHostException("hidden"))).equals("plugin_dns"),"sanitize DNS plugin failure");
+        params.put("t","1");
+        params.put("ext","!");
+        expect(request(Method.GET,site,"").get("error").getAsString().equals("invalid_filters") && status==400,"bad filter payload distinguished from plugin failure");
+        params.remove("ext");
+        expect(request(Method.GET,site,"").get("filters").getAsInt()==0,"missing ext uses empty filters");
+        params.put("t","plugin-failure");
+        JsonObject pluginFailure=request(Method.GET,site,"");
+        expect(status==500 && pluginFailure.get("error").getAsString().equals("plugin_class")
+                && !pluginFailure.toString().contains("private address"),"valid request reports sanitized plugin failure");
+        params.put("t","1");params.put("ext","e30=");
+        expect(request(Method.GET,site,"").get("filters").getAsInt()==0,"legacy padded empty filter accepted");
+        params.put("ext","");expect(request(Method.GET,site,"").get("filters").getAsInt()==0,"empty ext");
         params.put("ext","bnVsbA");expect(request(Method.GET,site,"").get("filters").getAsInt()==0,"decoded null map");
         params.clear();params.put("play","fixture");JsonObject play=request(Method.GET,site,"");
         expect(play.get("url").getAsString().equals("http://"+host+"/proxy?file=safe"),"localhost media rewritten");expect(play.getAsJsonObject("header").get("User-Agent").getAsString().equals("Fixture"),"media header");
+        JsonObject subOut=new JsonObject();
+        LumiSources.exportSubs(new JsonParser().parse("{\"subs\":[{},null,{\"url\":\"/cn.vtt\",\"name\":\"Chinese\",\"Cookie\":\"private\"}]}"),subOut);
+        JsonArray tracks=subOut.getAsJsonArray("subs");
+        expect(tracks.size()==1&&tracks.get(0).getAsJsonObject().get("url").getAsString().equals("/cn.vtt")&&!tracks.get(0).getAsJsonObject().has("Cookie"),"optional subtitle fields and allowlist");
         expect(LumiSources.upstreamAllowed(session(Method.GET,""),"/proxy"),"only minted upstream URL");
         expect(!LumiSources.upstreamAllowed(session(Method.GET,""),"/action"),"upstream management stays private");peer="10.0.0.9";expect(!LumiSources.upstreamAllowed(session(Method.GET,""),"/proxy"),"proxy peer isolation");peer="192.168.1.9";
         JsonElement escaped=new JsonParser().parse("{\"u\":\"http:\\/\\/localhost:6234\\/proxy?x=1\"}");expect(LumiSources.rewrite(escaped,"http://"+host,peer).getAsJsonObject().get("u").getAsString().equals("http://"+host+"/proxy?x=1"),"escaped JSON");
@@ -75,20 +97,17 @@ public final class BridgeContract{
         expect(!LumiTrust.prefs().getAll().toString().contains("fixture-secret"),"HTTP approval persisted as digest only");
         expect("HTTP://fixtures.example:65535/new".equals(LumiSources.checkedURL("HTTP://fixtures.example:65535/new")),"HTTP scheme case insensitive and port boundary");
         expect("https://fixtures.example/one".equals(LumiSources.checkedURL("https://fixtures.example/one")),"HTTPS remains allowed");
-        Field clockOffset=android.os.SystemClock.class.getField("offset");
-        long originalOffset=clockOffset.getLong(null);
-        try{
-            clockOffset.setLong(null,originalOffset+60_000L);
-            long windowStart=android.os.SystemClock.elapsedRealtime();
-            for(int i=1;i<=120;i++){
-                List<String> proofs=LumiTrust.proofs(challenge,endpoint);
-                expect(proofs!=null&&!proofs.isEmpty(),"identity burst proof "+i);
-            }
-            expect(android.os.SystemClock.elapsedRealtime()-windowStart<60_000L,"identity burst fits in one window");
-        }finally{clockOffset.setLong(null,originalOffset);}
+        android.os.SystemClock.class.getField("offset").setLong(null,61000);
+        boolean full=true;for(int i=0;i<300;i++)full &= LumiTrust.proofs(challenge,endpoint)!=null;
+        expect(full && LumiTrust.proofs(challenge,endpoint)==null,"300 identity checks per window then busy");
+        android.os.SystemClock.class.getField("offset").setLong(null,122000);
+        expect(LumiTrust.proofs(challenge,endpoint)!=null,"identity window resets");
+        expect(LumiSources.SLOTS.tryAcquire(5),"all slots available");
+        Thread release=new Thread(()->{try{Thread.sleep(150);}catch(InterruptedException ignored){}LumiSources.SLOTS.release();});
+        release.start();try{request(Method.GET,path+"status","");expect(status==200,"busy slot waits and recovers");}finally{release.join();LumiSources.SLOTS.release(4);}
         LumiTrust.refresh();String second=pair(LumiTrust.display());LumiTrust.revoke(LumiTrust.enc(LumiTrust.hash(t)));request(Method.GET,path+"status","");expect(status==404&&LumiTrust.auth(second),"single revocation");
         LumiTrust.revoke(null);expect(!LumiTrust.auth(second)&&LumiTrust.devices().isEmpty(),"revoke all");
-        LumiTrust.refresh();String exp=LumiTrust.display();android.os.SystemClock.class.getField("offset").setLong(null,600001);expect(LumiTrust.pair(exp,"timed-out")==null,"code expires in 10 minutes");
+        LumiTrust.refresh();String exp=LumiTrust.display();android.os.SystemClock.class.getField("offset").setLong(null,122000+600001);expect(LumiTrust.pair(exp,"timed-out")==null,"code expires in 10 minutes");
         LumiBridgeService.active=false;request(Method.GET,"/lumi/pair","");expect(status==403,"service stopped");
         System.out.println("PASS: "+tests+" JVM bridge assertions (private IP, pairing, 5-failure lock, identity, routes, switching, rewriting, revoke).");
     }

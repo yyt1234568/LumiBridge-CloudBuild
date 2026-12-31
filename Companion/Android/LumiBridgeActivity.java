@@ -37,6 +37,8 @@ public final class LumiBridgeActivity extends Activity {
     private void confirm(String label,Runnable yes){new AlertDialog.Builder(this).setTitle(label).setPositiveButton("确定",(d,w)->{yes.run();refresh();}).setNegativeButton("取消",null).show();}
     private void refresh(){String current="";try{current=LumiSources.pendingHost(VodConfig.getUrl());}catch(RuntimeException ignored){}
         status.setText("状态："+LumiBridgeService.state+"    地址："+LumiSources.lan()+"\n设备："+LumiBridgeService.deviceName()+"    已配对："+LumiTrust.devices().size()+"    保活："+(LumiTrust.prefs().getBoolean("wake",false)?"开启":"关闭")+"\n当前订阅："+(current==null||current.isEmpty()?"无":current));
+        String siteFailure = LumiSources.lastSiteFailure;
+        if (!siteFailure.isEmpty()) status.append("\n最近片源错误：" + siteFailure);
         code.setText("配对码："+LumiTrust.display());shown=LumiTrust.pending();approve.setEnabled(shown!=null);approve.setText(shown==null?"无待批准订阅":"允许此订阅："+LumiSources.pendingHost(shown));}
     private final Runnable tick=new Runnable(){public void run(){refresh();ui.postDelayed(this,2000);}};
     @Override public void onResume(){super.onResume();ui.post(tick);}

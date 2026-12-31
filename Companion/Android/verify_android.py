@@ -53,7 +53,7 @@ case "getAll":return new HashMap<>(map);case "contains":return map.containsKey(a
         stubs[TV+"server.Server"]='''public class Server {public static Server get(){return new Server();}public String getLanAddress(){return "http://192.168.1.4:9978";}public boolean ensureRunning(){return false;}}'''
         stubs[TV+"server.impl.Process"]='''import java.util.Map;import fi.iki.elonen.NanoHTTPD.*;public interface Process{boolean isRequest(IHTTPSession s,String uri);Response doResponse(IHTTPSession s,String uri,Map<String,String> files);}'''
         stubs[TV+"api.SiteApi"]='''import java.util.*;import com.fongmi.android.tv.bean.*;public class SiteApi{ public static Result playerContent(String k,String f,String p){return new Result("{}");}
-public static Result homeContent(Site s){return new Result("{}");} public static Result categoryContent(String k,String t,String p,boolean f,HashMap<String,String> x){if(x==null)throw new AssertionError();return new Result("{\\"filters\\":"+x.size()+"}");}
+public static Result homeContent(Site s){return new Result("{}");} public static Result categoryContent(String k,String t,String p,boolean f,HashMap<String,String> x){if(x==null)throw new AssertionError();if(t.equals("plugin-failure"))throw new IllegalStateException("private address",new NoClassDefFoundError("fixture"));return new Result("{\\"filters\\":"+x.size()+"}");}
 public static Result detailContent(String k,String id){return new Result("{}");} public static Result searchContent(Site s,String term,boolean quick,String page){return new Result("{}");}}'''
         classpath=os.pathsep.join(map(str,[android,gson,nano]));javac=str(jdk/"bin/javac")
         sources=[write(src,k,v) for k,v in stubs.items()]+[str(p) for p in sorted(HERE.glob("Lumi*.java"))]

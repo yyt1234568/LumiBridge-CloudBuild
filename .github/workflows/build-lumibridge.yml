@@ -3,7 +3,7 @@ name: Build LumiBridge TV APK
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, bridge-diagnostics-build14]
 
 permissions:
   contents: read
@@ -142,5 +142,46 @@ jobs:
         with:
           name: LumiBridge-TV-APKs
           path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Build side-by-side LumiBridge diagnostic app
+        working-directory: ${{ runner.temp }}/YingShiCang
+        env:
+          PYTHON_BUILD: ${{ steps.python.outputs.python-path }}
+        run: |
+          export MEDIA3_DIR="$HOME/ysc-media3/media"
+          export MEDIA3_REPO="$HOME/ysc-media3/repo"
+          python - <<'PY_DIAG'
+          from pathlib import Path
+
+          gradle = Path("app/build.gradle")
+          app_id = 'applicationId "com.lumi.bridge.tv"'
+          config = gradle.read_text()
+          assert config.count(app_id) == 1
+          gradle.write_text(config.replace(app_id, 'applicationId "com.lumi.bridge.tv.diagnostics"'))
+          manifest = Path("app/src/main/AndroidManifest.xml")
+          text = manifest.read_text()
+          assert 'android:label="LumiBridge"' in text
+          manifest.write_text(text.replace('android:label="LumiBridge"', 'android:label="LumiBridge 诊断"'))
+          PY_DIAG
+          ./gradlew :app:clean :app:assembleLeanbackDebug --console=plain
+          mkdir -p "$RUNNER_TEMP/diagnostics"
+          shopt -s nullglob
+          for abi in arm64-v8a armeabi-v7a; do
+            apks=(app/build/outputs/apk/leanback/debug/*"$abi"*.apk)
+            if (( ${#apks[@]} != 1 )); then
+              echo "::error::Expected one diagnostic APK for $abi"
+              exit 1
+            fi
+            cp "${apks[0]}" "$RUNNER_TEMP/diagnostics/LumiBridge-diagnostics-$abi.apk"
+          done
+          cd "$RUNNER_TEMP/diagnostics"
+          sha256sum ./*.apk > SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: LumiBridge-Diagnostics-APKs
+          path: ${{ runner.temp }}/diagnostics/
           if-no-files-found: error
           retention-days: 30

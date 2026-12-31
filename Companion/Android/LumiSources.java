@@ -24,7 +24,10 @@ import java.util.regex.*;
 
 public final class LumiSources implements Process {
     static final Gson JSON=new Gson();
-    static final Semaphore SLOTS=new Semaphore(5),SWITCH=new Semaphore(1);
+    static final Semaphore SLOTS = new Semaphore(5);
+    private static final Semaphore CONTROL = new Semaphore(3);
+    static final Semaphore SWITCH = new Semaphore(1);
+    static volatile String lastSiteFailure = "";
     static final Pattern LOOP=Pattern.compile("(?i)http://(?:127\\.0\\.0\\.1|localhost):[0-9]{1,5}/");
     private static final Map<String,Long> grants=new LinkedHashMap<>();
     static synchronized void clearGrants(){grants.clear();}
@@ -118,10 +121,19 @@ public final class LumiSources implements Process {
     @Override public Response doResponse(IHTTPSession s,String path,Map<String,String> files){
         String peer=LumiTrust.ipv4(s.getRemoteIpAddress()),lan=lan();
         if(!LumiBridgeService.active||peer.isEmpty()||hasOrigin(s)||lan.isEmpty()||!lan.substring(7).equalsIgnoreCase(header(s,"host")))return error(Status.FORBIDDEN,"not_available");
-        final boolean acquired;
-        try{acquired=SLOTS.tryAcquire(5,TimeUnit.SECONDS);}catch(InterruptedException e){Thread.currentThread().interrupt();return error(Status.SERVICE_UNAVAILABLE,"interrupted");}
-        if(!acquired)return error(Status.SERVICE_UNAVAILABLE,"busy");
-        try{String[] parts=path.split("/",-1);boolean get=s.getMethod()==NanoHTTPD.Method.GET,post=s.getMethod()==NanoHTTPD.Method.POST;
+        String[] parts = path.split("/", -1);
+        // A slow plugin must leave room for an identity check, status poll or pairing.
+        boolean siteCall = parts.length == 4 && parts[3].startsWith("s-");
+        Semaphore permits = siteCall ? SLOTS : CONTROL;
+        try {
+            if (!permits.tryAcquire(siteCall ? 5 : 1, TimeUnit.SECONDS)) {
+                return error(Status.SERVICE_UNAVAILABLE, "busy");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return error(Status.SERVICE_UNAVAILABLE, "interrupted");
+        }
+        try{boolean get=s.getMethod()==NanoHTTPD.Method.GET,post=s.getMethod()==NanoHTTPD.Method.POST;
             if(parts.length==3&&parts[2].equals("pair")){
                 if(get){JsonObject j=new JsonObject();j.addProperty("method","POST");return ok(j);}if(!post)return error(Status.METHOD_NOT_ALLOWED,"method");
                 JsonObject p=body(s);String name=text(field(p,"deviceName"),80),t=LumiTrust.pair(field(p,"code"),name);if(t==null)return error(Status.FORBIDDEN,"pair_failed");
@@ -137,10 +149,66 @@ public final class LumiSources implements Process {
             if(route.equals("switch")){if(get){JsonObject j=new JsonObject();j.addProperty("method","POST");return ok(j);}if(!post)return error(Status.METHOD_NOT_ALLOWED,"method");return change(checkedURL(field(body(s),"url")),parts[2]);}
             if(!get)return error(Status.METHOD_NOT_ALLOWED,"method");
             if(route.equals("status")){JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.5.0");return ok(j);}
-            if(route.equals("config")){JsonObject j=new JsonObject();j.add("sites",siteList(v));j.add("parses",parses(v));j.add("rules",rules(v));LiveConfig l=LiveConfig.get();j.add("lives",lives(l));return reply(Status.OK,rewrite(j,lan,peer).toString());}
-            if(v!=null&&v.getSites()!=null)for(Site site:v.getSites())if(visible(site)&&route.equals("s-"+label(site.getKey())))return reply(Status.OK,rewrite(new JsonParser().parse(query(site,s.getParms())),lan,peer).toString());
+            if(route.equals("config")){JsonObject j=new JsonObject();String current=VodConfig.getUrl(); if(current!=null&&!current.isEmpty())j.addProperty("sourceId",LumiTrust.enc(LumiTrust.hash(current)));j.add("sites",siteList(v));j.add("parses",parses(v));j.add("rules",rules(v));LiveConfig l=LiveConfig.get();j.add("lives",lives(l));return reply(Status.OK,rewrite(j,lan,peer).toString());}
+            if (v != null && v.getSites() != null) {
+                for (Site site : v.getSites()) {
+                    if (visible(site) && route.equals("s-" + label(site.getKey()))) {
+                        return siteResponse(site, s.getParms(), lan, peer);
+                    }
+                }
+            }
             return error(Status.NOT_FOUND,"not_found");
-        }catch(IllegalArgumentException|IllegalStateException|JsonParseException e){return error(Status.BAD_REQUEST,"invalid_request");}catch(InterruptedException e){Thread.currentThread().interrupt();return error(Status.SERVICE_UNAVAILABLE,"interrupted");}catch(Exception e){return error(Status.INTERNAL_ERROR,"unavailable");}finally{SLOTS.release();}
+        }catch(IllegalArgumentException|IllegalStateException|JsonParseException e){return error(Status.BAD_REQUEST,"invalid_request");}catch(InterruptedException e){Thread.currentThread().interrupt();return error(Status.SERVICE_UNAVAILABLE,"interrupted");}catch(Exception e){return error(Status.INTERNAL_ERROR,"unavailable");}finally{permits.release();}
+    }
+    private Response siteResponse(Site site, Map<String, String> params, String lan, String peer)
+            throws InterruptedException {
+        try {
+            JsonElement result = new JsonParser().parse(query(site, params));
+            return reply(Status.OK, rewrite(result, lan, peer).toString());
+        } catch (InvalidFilters invalid) {
+            return error(Status.BAD_REQUEST, "invalid_filters");
+        } catch (InterruptedException interrupted) {
+            throw interrupted;
+        } catch (Exception | LinkageError failure) {
+            String kind = pluginError(failure);
+            lastSiteFailure = kind;
+            return error(Status.INTERNAL_ERROR, kind);
+        }
+    }
+    // The catalog or plugin can throw IllegalStateException for a valid client request.
+    // Return a stable category and keep exception text (possibly containing credentials) on Android.
+    static String pluginError(Throwable failure) {
+        for (int depth = 0; failure != null && depth < 10; depth++, failure = failure.getCause()) {
+            if (failure instanceof UnsatisfiedLinkError) return "plugin_native";
+            if (failure instanceof ClassNotFoundException || failure instanceof NoClassDefFoundError)
+                return "plugin_class";
+            if (failure instanceof javax.net.ssl.SSLException) return "plugin_tls";
+            if (failure instanceof java.net.UnknownHostException) return "plugin_dns";
+            if (failure instanceof java.net.SocketTimeoutException
+                    || failure instanceof TimeoutException) return "plugin_timeout";
+        }
+        return "plugin_failed";
+    }
+    private static final class InvalidFilters extends IllegalArgumentException {}
+    static void exportSubs(JsonElement raw,JsonObject item){
+        if(raw==null||!raw.isJsonObject())return;
+        JsonElement src=raw.getAsJsonObject().get("subs");
+        if(src==null||!src.isJsonArray())return;
+        JsonArray tracks=new JsonArray();int scanned=0;
+        for(JsonElement tr:src.getAsJsonArray()){
+            if(++scanned>128||tracks.size()>=96)break;
+            if(tr==null||!tr.isJsonObject())continue;
+            JsonObject row=tr.getAsJsonObject();JsonElement url=row.get("url");
+            if(url==null||!url.isJsonPrimitive()||!url.getAsJsonPrimitive().isString())continue;
+            String target=url.getAsString();if(target.isEmpty()||target.length()>8192)continue;
+            JsonObject clean=new JsonObject();clean.addProperty("url",target);
+            for(String k:new String[]{"name","label","lang","format"}){
+                JsonElement field=row.get(k);if(field==null||!field.isJsonPrimitive()||!field.getAsJsonPrimitive().isString())continue;
+                String v=field.getAsString();if(!v.isEmpty()&&v.length()<=128)clean.addProperty(k,v);
+            }
+            tracks.add(clean);
+        }
+        item.add("subs",tracks);
     }
     private String query(Site site, Map<String,String> p) throws Exception {
         String key = site.getKey();
@@ -160,6 +228,9 @@ public final class LumiSources implements Process {
             }
             item.add("header", headers);
             item.add("danmaku",tree(result.getDanmaku()));
+            // Older upstream Result models may have no subtitle property. Optional
+            // data must never prevent delivery of the valid playback URL and headers.
+            try{exportSubs(tree(result),item);}catch(RuntimeException ignored){}
             return item.toString();
         }
         if (p.containsKey("ids")) return SiteApi.detailContent(key,p.get("ids")).toString();
@@ -171,9 +242,13 @@ public final class LumiSources implements Process {
             HashMap<String,String> filters = new HashMap<>();
             String ext = p.get("ext");
             if (ext != null && !ext.trim().isEmpty()) {
-                String data = new String(Base64.decode(ext.trim(), Base64.URL_SAFE), StandardCharsets.UTF_8);
-                HashMap<String,String> parsed = JSON.fromJson(data,new TypeToken<HashMap<String,String>>(){}.getType());
-                if (parsed != null) filters = parsed;
+                try {
+                    String data = new String(Base64.decode(ext.trim(), Base64.URL_SAFE), StandardCharsets.UTF_8);
+                    HashMap<String,String> parsed = JSON.fromJson(data,new TypeToken<HashMap<String,String>>(){}.getType());
+                    if (parsed != null) filters = parsed;
+                } catch (IllegalArgumentException | JsonParseException malformed) {
+                    throw new InvalidFilters();
+                }
             }
             return SiteApi.categoryContent(key,p.get("t"),page,true,filters).toString();
         }
