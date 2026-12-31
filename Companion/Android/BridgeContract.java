@@ -388,6 +388,43 @@ public final class BridgeContract{
             target.delete();LumiTrust.revoke(owner);VodConfig.url=initial;LumiDiagnostics.began(VodConfig.get(),"");
         }
     }
+    private void recoveryProcessContract()throws Exception{
+        final String name="com.lumi.bridge.tv",pkg=name;int uid=12001,self=340;
+        LumiRecoveryState.OwnProcess correct=new LumiRecoveryState.OwnProcess(410,uid,name,new String[]{pkg});
+        List<LumiRecoveryState.OwnProcess> candidates=Arrays.asList(correct,
+            new LumiRecoveryState.OwnProcess(411,uid,name+":recovery",new String[]{pkg}),
+            new LumiRecoveryState.OwnProcess(412,uid+1,name,new String[]{pkg}),
+            new LumiRecoveryState.OwnProcess(413,uid,"com.other",new String[]{"com.other"}),
+            new LumiRecoveryState.OwnProcess(414,uid,name,new String[]{"com.other"}),
+            new LumiRecoveryState.OwnProcess(self,uid,name,new String[]{pkg}),
+            new LumiRecoveryState.OwnProcess(-1,uid,name,new String[]{pkg}));
+        expect(LumiRecoveryState.candidate(candidates,uid,self,name,pkg)==410,"recovery accepts exact own UID, package, process name and distinct positive PID only");
+        expect(LumiRecoveryState.candidate(candidates.subList(1,candidates.size()),uid,self,name,pkg)==-1,"foreign/recovery/invalid processes never selected");
+        expect(LumiRecoveryState.candidate(Arrays.asList(correct,new LumiRecoveryState.OwnProcess(415,uid,name,new String[]{pkg})),uid,self,name,pkg)==-1,"ambiguous main process identity fails closed");
+        expect(LumiRecoveryState.candidate(null,uid,self,name,pkg)==-1&&LumiRecoveryState.candidate(Collections.singletonList(correct),uid,self,name,"other.package")==-1,"missing or different OS process evidence fails closed");
+        expect(LumiRecoveryState.isRecoveryName(name+":recovery",name)&&!LumiRecoveryState.isRecoveryName(name,name)&&!LumiRecoveryState.isRecoveryName(name+":recovery-fake",name),"only exact recovery process identity takes startup fast path");
+        java.io.File temp=java.nio.file.Files.createTempDirectory("lumi-recovery-contract-").toFile();
+        try{
+            expect(!LumiRecoveryState.paused(temp),"fresh pause marker absent");
+            expect(LumiRecoveryState.paused(null)&&!LumiRecoveryState.clear(null),"unavailable private directory fails closed");
+            expect(LumiRecoveryState.writePause(temp,false)&&LumiRecoveryState.paused(temp)&&!LumiRecoveryState.verification(temp),"atomic manual marker on actual filesystem");
+            expect(LumiRecoveryState.writePause(temp,true)&&LumiRecoveryState.verification(temp),"verification pause upgraded atomically");
+            expect(LumiRecoveryState.writePause(temp,false)&&LumiRecoveryState.verification(temp),"existing verification pause not downgraded");
+            expect(!LumiRecoveryState.writePause(LumiRecoveryState.marker(temp),true),"invalid directory fails before mutation");
+            expect(LumiRecoveryState.clear(temp)&&!LumiRecoveryState.paused(temp),"only explicit marker clearance resumes");
+            java.nio.file.Files.write(LumiRecoveryState.marker(temp).toPath(),"truncated".getBytes(StandardCharsets.UTF_8));
+            expect(LumiRecoveryState.paused(temp)&&!LumiRecoveryState.verification(temp),"malformed pre-existing marker still pauses safely");
+            expect(LumiRecoveryState.clear(temp),"clear corrupted marker only on intentional resume");
+        } finally {
+            LumiRecoveryState.clear(temp);temp.delete();
+        }
+        Map<String,?> prefs=new HashMap<>(LumiTrust.prefs().getAll());
+        expect(LumiRecoveryState.writePause(true)&&LumiBridgePause.paused()&&"verification_required".equals(LumiBridgePause.reason()),"independent marker-only write activates main plugin gate");
+        expect(prefs.equals(LumiTrust.prefs().getAll()),"recovery process marker does not modify pairing/approval/subscription/shared preferences");
+        try{LumiBridgePause.requirePlugin();throw new AssertionError("marker-only gate escaped");}
+        catch(IllegalStateException refused){expect(refused.getCause() instanceof IOException,"marker-only pause blocks official plugin entry");}
+        expect(LumiBridgePause.resumeLocal()&&!LumiRecoveryState.paused()&&!LumiBridgePause.paused(),"only local resume clears durable marker and old prefs");
+    }
     private void recoveryAndRotation(String legacy)throws Exception{
         expect(!LumiBridgePause.paused(),"recovery begins unpaused");
         KeyPair key=keyPair();LumiTrust.refresh();
@@ -674,6 +711,7 @@ public final class BridgeContract{
         LumiSources.SWITCH.acquire();try{request(Method.POST,path+"switch",httpBody);expect(status==409,"switch mutex");}finally{LumiSources.SWITCH.release();}
         officialGitee();
         fixedGitee(t);
+        recoveryProcessContract();
         recoveryAndRotation(t);
         params.clear();params.put("wd","fixture");params.put("quick","true");
         com.fongmi.android.tv.bean.Site.quickEnabled=false;

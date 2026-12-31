@@ -8,6 +8,10 @@ import android.content.Intent;
 public final class LumiSafeExitReceiver extends BroadcastReceiver {
     static final String ACTION="com.lumi.bridge.PAUSE_AND_EXIT";
     @Override public void onReceive(Context context,Intent intent){
-        if(intent!=null&&ACTION.equals(intent.getAction()))LumiBridgePause.exitLocal(context,false);
+        if(intent!=null&&ACTION.equals(intent.getAction())){
+            // A legacy immutable notification only opens the confirmation UI.
+            try{context.startActivity(new Intent(context,LumiRecoveryActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));}
+            catch(RuntimeException ignored){}
+        }
     }
 }

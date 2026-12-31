@@ -8,7 +8,7 @@ import os
 
 HERE = Path(__file__).resolve().parent
 PACKAGE = "com.fongmi.android.tv.server.process"
-NAMES = ["LumiMediaContract","LumiRemoteParser","LumiPlayerEvidence","LumiBridgePause","LumiSafeExitReceiver","LumiBridgeOrientation","LumiVerificationWindow","LumiGiteePins", "LumiGiteeFallback", "LumiGiteeHttp", "LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
+NAMES = ["LumiRecoveryState","LumiRecoveryActivity","LumiMediaContract","LumiRemoteParser","LumiPlayerEvidence","LumiBridgePause","LumiSafeExitReceiver","LumiBridgeOrientation","LumiVerificationWindow","LumiGiteePins", "LumiGiteeFallback", "LumiGiteeHttp", "LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
 
 def edit_once(text, old, new):
     if text.count(new) == 1: return text
@@ -28,6 +28,14 @@ def prepare(root, check=False):
     planned={}
     g=edit_once(gradle.read_text(), 'applicationId "com.yingshicang.player"', 'applicationId "com.lumi.bridge.tv"')
     planned[gradle]=g # No ABI filter changes: upstream dual ARM split policy remains intact.
+    # Recovery must not initialize plugin/library/diagnostic-upload machinery.
+    application=file("app/src/main/java/com/fongmi/android/tv/App.java")
+    ap=application.read_text();recover=PACKAGE+".LumiRecoveryState"
+    ap=edit_once(ap,"public void onCreate() {\n        super.onCreate();","public void onCreate() {\n        super.onCreate();\n        if ("+recover+".isRecoveryProcess(this)) return;")
+    ap=edit_once(ap,"super.onTrimMemory(level);\n        MemorySignal.trim(this, level);","super.onTrimMemory(level);\n        if ("+recover+".isRecoveryProcess(this)) return;\n        MemorySignal.trim(this, level);")
+    ap=edit_once(ap,"super.onLowMemory();\n        MemorySignal.low(this);","super.onLowMemory();\n        if ("+recover+".isRecoveryProcess(this)) return;\n        MemorySignal.low(this);")
+    planned[application]=ap
+
     n=nano.read_text()
     anchor='process.add(new com.fongmi.android.tv.server.process.Sources());'
     n=edit_once(n,anchor,'process.add(new '+PACKAGE+'.LumiSources());\n        '+anchor)
@@ -379,6 +387,10 @@ def prepare(root, check=False):
     m=edit_once(m, 'tools:replace="android:allowBackup"', 'tools:replace="android:allowBackup,android:label"')
     block=f'''        <!-- LumiBridge 0.5 · runtime LAN pairing; no exported service. -->
         <activity android:name="{PACKAGE}.LumiBridgeActivity" android:exported="true" android:label="LumiBridge" android:screenOrientation="unspecified" android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize">
+            <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /><category android:name="android.intent.category.LEANBACK_LAUNCHER" /></intent-filter>
+        </activity>
+        <!-- Separate launcher opens a local confirmation page only; no command/PID Intent extras. -->
+        <activity android:name="{PACKAGE}.LumiRecoveryActivity" android:exported="true" android:process=":recovery" android:taskAffinity="com.lumi.bridge.tv.recovery" android:label="LumiBridge 安全退出" android:excludeFromRecents="false">
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /><category android:name="android.intent.category.LEANBACK_LAUNCHER" /></intent-filter>
         </activity>
         <service android:name="{PACKAGE}.LumiBridgeService" android:exported="false" android:foregroundServiceType="connectedDevice" />

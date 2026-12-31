@@ -20,11 +20,12 @@ public final class LumiBridgeActivity extends Activity {
     private Button btn(String s,Runnable r){Button b=new Button(this);b.setText(s);b.setAllCaps(false);b.setFocusable(true);b.setOnClickListener(v->r.run());box.addView(b);return b;}
     @Override public void onCreate(Bundle b){
         super.onCreate(b);scroll=new ScrollView(this);scroll.setFillViewport(true);box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setBackgroundColor(Color.rgb(19,27,38));scroll.addView(box);setContentView(scroll);layoutFor(getResources().getConfiguration());
-        verification=new LumiVerificationWindow(this,()->LumiBridgePause.exitLocal(this,true));
+        verification=new LumiVerificationWindow(this,this::openRecovery);
         title("LumiBridge · 电视解析节点 0.7.0 (24)",30);status=info();code=info();
         title("新设备配对时只核对一次设备指纹并确认订阅控制权限；之后由该设备自动选择订阅。第三方插件可能在本机运行。仅限可信设备及家庭网。",16);
         btn("开启 / 重启转接服务",()->{LumiTrust.prefs().edit().putBoolean("enabled",true).apply();LumiBridgeService.start(this);}).requestFocus();
         pausePlugins=btn("暂停插件并安全退出",this::pauseOrResume);
+        btn("允许安全退出通知（可选）",this::notificationPermission);
         btn("在本机打开官方影视仓界面（手动登录 / 验证 / 播放）",this::openLocalPlayback);
         localExit=btn("确认已关闭本机官方界面，恢复远程解析",this::recoverLocalPlayback);
         orientation=btn("屏幕方向：自动",this::chooseOrientation);
@@ -106,13 +107,24 @@ public final class LumiBridgeActivity extends Activity {
             }).setNegativeButton("取消",null).create();
         choose.show();
     }
+    private void openRecovery(){
+        try{startActivity(new Intent(this,LumiRecoveryActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));}
+        catch(RuntimeException blocked){Toast.makeText(this,"请从系统应用列表打开 LumiBridge 安全退出",Toast.LENGTH_LONG).show();}
+    }
+    private void notificationPermission(){
+        // API33+ permission is requested only after the user explicitly taps.
+        String permission="android.permission.POST_NOTIFICATIONS";
+        if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(permission)!=android.content.pm.PackageManager.PERMISSION_GRANTED)
+            requestPermissions(new String[]{permission},5207);
+        else Toast.makeText(this,"通知权限已允许或系统不需额外授权。也可直接打开独立安全退出入口。",Toast.LENGTH_LONG).show();
+    }
     private void pauseOrResume(){
         if(LumiBridgePause.paused()){
             confirm("恢复第三方插件？此操作不会直接启动上次片源；下一次由 LumiBox 主动同步订阅后才可能请求插件。",()->{
                 boolean saved=LumiBridgePause.resumeLocal();if(saved&&LumiBridgeService.active)LumiBridgeService.start(this);Toast.makeText(this,saved?"已恢复，请在 LumiBox 重新同步":"恢复失败，保持暂停",Toast.LENGTH_LONG).show();
             });
         }else{
-            confirm("暂停第三方插件并退出本应用？已配对设备、订阅和固定备用授权均保留，重新打开 LumiBridge 后可手动恢复。",()->LumiBridgePause.exitLocal(this,false));
+            openRecovery();
         }
     }
     @Override public void onConfigurationChanged(Configuration newConfig){super.onConfigurationChanged(newConfig);layoutFor(newConfig);}

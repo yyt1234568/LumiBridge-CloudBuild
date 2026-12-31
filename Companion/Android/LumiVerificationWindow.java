@@ -72,12 +72,12 @@ final class LumiVerificationWindow {
         try{
             AlertDialog prompt=new AlertDialog.Builder(host)
                 .setTitle("第三方接口需要验证")
-                .setMessage("这是片源自身的验证窗口，不是 LumiBridge 的配对。你可以自行验证，也可以退出并暂停第三方插件。退出不会获得接口权限，也不会清除已有配对、订阅或固定版本。重新打开应用后，可在主界面手动恢复插件。返回键也会安全退出。")
-                .setPositiveButton("退出验证并暂停插件",(d,w)->exit.pauseAndExit())
+                .setMessage("这是片源自身的验证窗口，不是 LumiBridge 的配对。你可以自行验证，也可以退出并暂停第三方插件。退出不会获得接口权限，也不会清除已有配对、订阅或固定版本。重新打开应用后，可在主界面手动恢复插件。仅明确打开独立安全退出面板并确认才会暂停；返回键只关闭此提示。")
+                .setPositiveButton("打开安全退出面板",(d,w)->exit.pauseAndExit())
                 .setNegativeButton("继续自行验证",(d,w)->{})
                 .create();
             dialog=prompt;prompt.setCanceledOnTouchOutside(false);
-            prompt.setOnCancelListener(d->exit.pauseAndExit());
+            prompt.setOnCancelListener(d->{});
             prompt.setOnDismissListener(d->{if(dialog==prompt)dialog=null;promptOpen=false;});
             prompt.show();
         }catch(RuntimeException noWindow){promptOpen=false;dialog=null;}
