@@ -29,6 +29,11 @@ public final class LumiSources implements Process {
     private static final Semaphore CONTROL = new Semaphore(3);
     static final Semaphore SWITCH = new Semaphore(1);
     static volatile String lastSiteFailure = "";
+    private static volatile SiteDiagnostic latestSite;
+    private static final class SiteDiagnostic{
+        final VodConfig config;final String owner;final LumiDiagnostics.Problem problem;
+        SiteDiagnostic(VodConfig config,String token,LumiDiagnostics.Problem problem){this.config=config;this.owner=LumiTrust.enc(LumiTrust.hash(token));this.problem=problem;}
+    }
     static final Pattern LOOP=Pattern.compile("(?i)http://(?:127\\.0\\.0\\.1|localhost):[0-9]{1,5}/");
     private static final Map<String,Long> grants=new LinkedHashMap<>();
     static synchronized void clearGrants(){grants.clear();}
@@ -49,6 +54,7 @@ public final class LumiSources implements Process {
     static boolean hasOrigin(IHTTPSession s){for(String key:s.getHeaders().keySet())if("origin".equalsIgnoreCase(key))return true;return false;}
     static String header(IHTTPSession s,String key){for(Map.Entry<String,String> v:s.getHeaders().entrySet())if(key.equalsIgnoreCase(v.getKey()))return v.getValue();return "";}
     static Response reply(Status status,String body){
+        LumiTrace.http(status.getRequestStatus());
         Response r=NanoHTTPD.newFixedLengthResponse(status,"application/json; charset=utf-8",body);
         r.addHeader("Cache-Control","no-store");r.addHeader("Referrer-Policy","no-referrer");r.addHeader("X-Content-Type-Options","nosniff");
         // Early rejection intentionally does not parse an untrusted POST body.
@@ -57,7 +63,7 @@ public final class LumiSources implements Process {
         if(status!=Status.OK)r.closeConnection(true);
         return r;
     }
-    static Response error(Status status,String id){return reply(status,"{\"ok\":false,\"error\":\""+id+"\"}");}
+    static Response error(Status status,String id){LumiTrace.error(id);return reply(status,"{\"ok\":false,\"error\":\""+id+"\"}");}
     static Response ok(JsonObject j){j.addProperty("ok",true);return reply(Status.OK,j.toString());}
     static String lan(){String u=Server.get().getLanAddress();if(u==null||u.isEmpty())return "";try{URI v=URI.create(u);return "http".equals(v.getScheme())&&!LumiTrust.ipv4(v.getHost()).isEmpty()&&v.getPort()>0&&v.getPort()<=65535&&v.getRawUserInfo()==null?"http://"+v.getHost()+":"+v.getPort():"";}catch(Exception e){return "";}}
     static String label(String x){return LumiTrust.enc(x.getBytes(StandardCharsets.UTF_8));}
@@ -128,8 +134,9 @@ public final class LumiSources implements Process {
             java.util.concurrent.atomic.AtomicReference<VodConfig> attempt=new java.util.concurrent.atomic.AtomicReference<>();
             Config saved=SourceManager.save(pendingHost(url),url); // Database work stays on the request thread.
             final long deadline=SystemClock.elapsedRealtime()+60000;
+            final LumiTrace.Context correlation=LumiTrace.capture();
             App.post(()->{
-                try{
+                try(LumiTrace.Scope carried=LumiTrace.carry(correlation)){
                     if(SystemClock.elapsedRealtime()>=deadline){result.complete("load_timeout");return;}
                     if(!LumiBridgeService.active||!LumiTrust.auth(token)){result.complete("not_available");return;}
                     if(signedKey!=null&&!LumiTrust.stillGranted(token,signedKey)){result.complete("subscription_grant_required");return;}
@@ -148,7 +155,7 @@ public final class LumiSources implements Process {
                 if("load_failed".equals(outcome)&&attempt.get()!=null){
                     JsonObject report=new JsonObject();LumiDiagnostics.describe(report,attempt.get());
                     if("failed".equals(report.get("jarState").getAsString())){
-                        report.addProperty("ok",false);report.addProperty("error",report.get("jarError").getAsString());
+                        report.addProperty("ok",false);report.addProperty("error",report.get("jarError").getAsString());LumiTrace.error(report.get("jarError").getAsString());LumiTrace.readiness(report);
                         return reply(Status.CONFLICT,report.toString());
                     }
                 }
@@ -156,7 +163,7 @@ public final class LumiSources implements Process {
                     ("not_available".equals(outcome)||"source_trust_required".equals(outcome)||"subscription_grant_required".equals(outcome))?Status.FORBIDDEN:Status.CONFLICT,outcome);
             }
             JsonObject out=new JsonObject();VodConfig active=VodConfig.get();out.addProperty("siteCount",siteList(active).size());
-            out.addProperty("config","/lumi/"+token+"/config"); LumiDiagnostics.describe(out,active);return ok(out);
+            out.addProperty("config","/lumi/"+token+"/config"); LumiDiagnostics.describe(out,active);LumiTrace.readiness(out);return ok(out);
         }catch(TimeoutException e){return error(Status.REQUEST_TIMEOUT,"load_timeout");}finally{SWITCH.release();}
     }
     private static volatile long restoreUntil;
@@ -190,6 +197,7 @@ public final class LumiSources implements Process {
             Thread.currentThread().interrupt();
             return error(Status.SERVICE_UNAVAILABLE, "interrupted");
         }
+        LumiTrace.Scope requestTrace=null;
         try{boolean get=s.getMethod()==NanoHTTPD.Method.GET,post=s.getMethod()==NanoHTTPD.Method.POST;
             if(parts.length==3&&parts[2].equals("pair")){
                 if(get){JsonObject j=new JsonObject();j.addProperty("method","POST");return ok(j);}if(!post)return error(Status.METHOD_NOT_ALLOWED,"method");
@@ -212,6 +220,10 @@ public final class LumiSources implements Process {
             if("missing".equals(cap))return error(Status.NOT_FOUND,"not_found");
             // A v2 pairing code alone is insufficient even to fetch or invoke a plugin route.
             if("pending".equals(cap)&&!"status".equals(route))return error(Status.FORBIDDEN,"subscription_grant_required");
+            if(post&&"switch".equals(route))requestTrace=LumiTrace.request(token,"switch");
+            else if(post&&"switchChallenge".equals(route))requestTrace=LumiTrace.request(token,"switch_challenge");
+            else if(get&&"config".equals(route))requestTrace=LumiTrace.request(token,"config");
+            else if(get&&siteCall){Map<String,String> params=s.getParms();requestTrace=LumiTrace.request(token,params.containsKey("play")?"play":params.containsKey("ids")?"detail":params.containsKey("wd")?"search":params.containsKey("t")?"category":"home");}
             if(route.equals("switchChallenge")){
                 if(!post)return error(Status.METHOD_NOT_ALLOWED,"method");
                 if(!"granted".equals(cap))return error(Status.FORBIDDEN,"subscription_grant_required");
@@ -232,23 +244,28 @@ public final class LumiSources implements Process {
             }
             if(!get)return error(Status.METHOD_NOT_ALLOWED,"method");
             if(route.equals("status")){
-                JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.5.2");j.addProperty("build",16);j.addProperty("subscriptionGrant",cap);
-                j.addProperty("lastSiteFailure","pending".equals(cap)?"":lastSiteFailure);
-                if(!"pending".equals(cap))LumiDiagnostics.describe(j,v);
+                JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.5.2");j.addProperty("build",17);j.addProperty("subscriptionGrant",cap);
+                SiteDiagnostic site=latestSite;
+                j.addProperty("lastSiteFailure","pending".equals(cap)||site==null||site.config!=v||!site.owner.equals(LumiTrust.enc(LumiTrust.hash(token)))?"":site.problem.detail);
+                if(!"pending".equals(cap)){
+                    LumiDiagnostics.describe(j,v,LumiTrace.owns(v,token));
+                    if(!j.has("tlsDiagnostic")&&site!=null&&site.config==v&&site.owner.equals(LumiTrust.enc(LumiTrust.hash(token)))&&site.problem.tls!=null)j.add("tlsDiagnostic",site.problem.tls);
+                    j.add("diagnosticJournal",LumiTrace.journal(token));j.add("diagnosticContext",LumiDiagnostics.deviceContext());
+                }
                 return ok(j);
             }
             if(route.equals("config")){JsonObject j=new JsonObject();String current=VodConfig.getUrl(); if(current!=null&&!current.isEmpty())j.addProperty("sourceId",LumiTrust.enc(LumiTrust.hash(current)));j.add("sites",siteList(v));j.add("parses",parses(v));j.add("rules",rules(v));LiveConfig l=LiveConfig.get();j.add("lives",lives(l));return reply(Status.OK,rewrite(j,lan,peer).toString());}
             if (v != null && v.getSites() != null) {
                 for (Site site : v.getSites()) {
                     if (visible(site) && route.equals("s-" + label(site.getKey()))) {
-                        return siteResponse(v,site, s.getParms(), lan, peer);
+                        return siteResponse(v,site, s.getParms(), lan, peer,token);
                     }
                 }
             }
             return error(Status.NOT_FOUND,"not_found");
-        }catch(IllegalArgumentException|IllegalStateException|JsonParseException e){return error(Status.BAD_REQUEST,"invalid_request");}catch(InterruptedException e){Thread.currentThread().interrupt();return error(Status.SERVICE_UNAVAILABLE,"interrupted");}catch(Exception e){return error(Status.INTERNAL_ERROR,"unavailable");}finally{permits.release();}
+        }catch(IllegalArgumentException|IllegalStateException|JsonParseException e){LumiTrace.failure(e);return error(Status.BAD_REQUEST,"invalid_request");}catch(InterruptedException e){Thread.currentThread().interrupt();return error(Status.SERVICE_UNAVAILABLE,"interrupted");}catch(Exception e){LumiTrace.failure(e);return error(Status.INTERNAL_ERROR,"unavailable");}finally{if(requestTrace!=null)requestTrace.close();permits.release();}
     }
-    private Response siteResponse(VodConfig owner, Site site, Map<String, String> params, String lan, String peer)
+    private Response siteResponse(VodConfig owner, Site site, Map<String, String> params, String lan, String peer,String token)
             throws InterruptedException {
         try {
             JsonElement result = new JsonParser().parse(query(site, params));
@@ -258,10 +275,10 @@ public final class LumiSources implements Process {
         } catch (InterruptedException interrupted) {
             throw interrupted;
         } catch (Exception | LinkageError failure) {
-            LumiDiagnostics.Problem f=LumiDiagnostics.failure(failure);
-            if(VodConfig.get()==owner)lastSiteFailure=f.detail;
+            LumiDiagnostics.Problem f=LumiDiagnostics.failure(failure,"plugin");LumiTrace.failure(failure);
+            if(VodConfig.get()==owner){lastSiteFailure=f.detail;latestSite=new SiteDiagnostic(owner,token,f);}
             JsonObject reply=new JsonObject();reply.addProperty("ok",false);reply.addProperty("error",f.code);
-            reply.addProperty("detail",f.detail);return reply(Status.INTERNAL_ERROR,reply.toString());
+            f.addTo(reply);return reply(Status.INTERNAL_ERROR,reply.toString());
         }
     }
     static String pluginError(Throwable failure){return LumiDiagnostics.failure(failure).code;}

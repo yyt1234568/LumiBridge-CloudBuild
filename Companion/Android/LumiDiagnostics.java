@@ -3,7 +3,10 @@ package com.fongmi.android.tv.server.process;
 import com.fongmi.android.tv.api.config.VodConfig;
 import com.fongmi.android.tv.api.loader.BaseLoader;
 import com.fongmi.android.tv.bean.Site;
-import com.google.gson.JsonObject;
+import com.google.gson.*;
+import com.github.catvod.net.LumiTransportEvidence;
+import android.os.Build;
+import java.security.MessageDigest;
 import java.io.*;
 import java.net.*;
 import java.util.*;
@@ -45,7 +48,74 @@ public final class LumiDiagnostics {
     }
     static final class Problem {
         final String code, detail;
-        Problem(String code,String detail){this.code=code;this.detail=detail;}
+        final JsonObject tls;
+        Problem(String code,String detail){this(code,detail,null);}
+        Problem(String code,String detail,JsonObject tls){this.code=code;this.detail=detail;this.tls=tls;}
+        void addTo(JsonObject json){json.addProperty("detail",detail);if(tls!=null)json.add("tlsDiagnostic",tls);}
+
+    }
+    static JsonArray causes(Throwable failure){
+        JsonArray out=new JsonArray();Set<Throwable> seen=Collections.newSetFromMap(new IdentityHashMap<Throwable,Boolean>());
+        for(Throwable t=failure;t!=null&&seen.size()<8&&seen.add(t);t=t.getCause())out.add(new JsonPrimitive(type(t)));
+        return out;
+    }
+    private static final Set<String> REASONS=new HashSet<>(Arrays.asList("EXPIRED","NOT_YET_VALID","REVOKED","UNDETERMINED_REVOCATION_STATUS","INVALID_SIGNATURE","ALGORITHM_CONSTRAINED","UNSPECIFIED","NO_TRUST_ANCHOR","NAME_CHAINING","INVALID_KEY_USAGE","INVALID_POLICY","UNRECOGNIZED_CRIT_EXT","NOT_CA_CERT","PATH_TOO_LONG","INVALID_NAME","UNKNOWN"));
+    private static String reason(CertPathValidatorException e){
+        CertPathValidatorException.Reason r=e.getReason();
+        if(r instanceof CertPathValidatorException.BasicReason||r instanceof PKIXReason){
+            String name=((Enum<?>)r).name();return REASONS.contains(name)?name:"UNKNOWN";
+        }
+        return "UNKNOWN";
+    }
+    private static long seconds(Date date){return date==null?0:date.getTime()/1000L;}
+    private static boolean date(long seconds){return seconds>=-2208988800L&&seconds<=7258118400L;}
+    static JsonObject deviceContext(){
+        JsonObject j=new JsonObject();long now=System.currentTimeMillis()/1000L;if(date(now))j.addProperty("deviceTime",now);
+        int api=Build.VERSION.SDK_INT;if(api>=1&&api<=100)j.addProperty("api",api);
+        j.addProperty("build",17);return j;
+    }
+    static Integer httpStatus(Throwable t){
+        Set<Throwable> seen=Collections.newSetFromMap(new IdentityHashMap<Throwable,Boolean>());
+        Integer code=null;while(t!=null&&seen.size()<20&&seen.add(t)){
+            String m=t instanceof IOException?t.getMessage():null;
+            if(m!=null){Matcher matcher=HTTP.matcher(m.length()>32?m.substring(0,32):m);if(matcher.find())code=Integer.parseInt(matcher.group(1));}
+            t=t.getCause();
+        }return code;
+    }
+    private static JsonObject tlsMetadata(Throwable failure,CertPathValidatorException path,String stage,String kind){
+        JsonObject j=new JsonObject();j.addProperty("stage",stage);
+        String reason=path!=null?reason(path):"certificate_expired".equals(kind)?"EXPIRED":"certificate_not_yet_valid".equals(kind)?"NOT_YET_VALID":"UNKNOWN";
+        j.addProperty("reason",reason);
+        j.addProperty("proxy","unknown");
+        LumiTransportEvidence transport=LumiTransportEvidence.find(failure);
+        if(transport!=null){
+            if(transport.hostDigest.matches("[a-f0-9]{64}"))j.addProperty("hostDigest",transport.hostDigest);
+            if(transport.port>=1&&transport.port<=65535)j.addProperty("port",transport.port);
+            if(Arrays.asList("direct","http","socks","unknown").contains(transport.proxy))j.addProperty("proxy",transport.proxy);
+        }
+        if(path!=null){
+            int index=path.getIndex();if(index>=-1&&index<=15)j.addProperty("certIndex",index);
+            try{
+                CertPath cp=path.getCertPath();
+                if(cp!=null){
+                    List<? extends java.security.cert.Certificate> chain=cp.getCertificates();
+                    if(chain.size()<=16)j.addProperty("chainLength",chain.size());
+                    JsonArray certs=new JsonArray();
+                    for(int i=0;i<Math.min(8,chain.size());i++){
+                        java.security.cert.Certificate cert=chain.get(i);if(!(cert instanceof X509Certificate))continue;
+                        X509Certificate x=(X509Certificate)cert;
+                        long notBefore=seconds(x.getNotBefore()),notAfter=seconds(x.getNotAfter());
+                        if(!date(notBefore)||!date(notAfter)||notAfter<notBefore)continue;
+                        byte[] encoded=x.getEncoded();if(encoded.length>65536)continue;
+                        String digest=LumiSignatures.hex(MessageDigest.getInstance("SHA-256").digest(encoded));
+                        JsonObject item=new JsonObject();item.addProperty("sha256",digest);item.addProperty("notBefore",notBefore);item.addProperty("notAfter",notAfter);certs.add(item);
+                    }if(certs.size()>0)j.add("certs",certs);
+                }
+            }catch(Exception unavailable){/* Failed certificate path may legitimately be unavailable. */}
+        }
+        long now=System.currentTimeMillis()/1000L;if(date(now))j.addProperty("deviceTime",now);
+        int api=Build.VERSION.SDK_INT;if(api>=1&&api<=100)j.addProperty("api",api);
+        return j;
     }
     private static final class TLS {
         String cause="",kind="unknown";int rank=-1;
@@ -83,13 +153,14 @@ public final class LumiDiagnostics {
             if(t instanceof SSLException)mark(t,"unknown",1);
         }
     }
-    static Problem failure(Throwable failure) {
+    static Problem failure(Throwable failure){return failure(failure,"unknown");}
+    static Problem failure(Throwable failure,String defaultStage) {
         String stage=null, generic=null, specific=null, root="Exception", status="";
         boolean entry=false, abi=false;
-        TLS tls=new TLS();
+        TLS tls=new TLS();CertPathValidatorException certPath=null;
         Set<Throwable> seen=Collections.newSetFromMap(new IdentityHashMap<Throwable,Boolean>());
         for(Throwable t=failure;t!=null && seen.size()<20 && seen.add(t);t=t.getCause()){
-            root=type(t);
+            root=type(t);if(t instanceof CertPathValidatorException)certPath=(CertPathValidatorException)t;
             String m=t.getMessage();
             if(m!=null&&m.length()>4096)m=m.substring(0,4096);
             if("源插件校验失败".equals(m)||"源插件校验信息获取失败".equals(m)||"Invalid plugin checksum".equals(m)) stage="jar_checksum";
@@ -108,7 +179,9 @@ public final class LumiDiagnostics {
         }
         if(!tls.cause.isEmpty()){
             String why="unknown".equals(tls.kind)&&" (HTTP 407)".equals(status)?"proxy":tls.kind;
-            return new Problem("plugin_tls","plugin_tls: "+tls.cause+" (TLS "+why+")");
+            String sourceStage="jar_checksum".equals(stage)?"jar_checksum":"jar_download".equals(generic)?"jar_download":defaultStage;
+            if(!Arrays.asList("jar_checksum","jar_download","plugin","unknown").contains(sourceStage))sourceStage="unknown";
+            return new Problem("plugin_tls","plugin_tls: "+tls.cause+" (TLS "+why+")",tlsMetadata(failure,certPath,sourceStage,why));
         }
         String code=stage!=null?stage:entry?"jar_entry_init":abi?"plugin_native":specific!=null?specific:generic!=null?generic:"plugin_failed";
         return new Problem(code,code+": "+root+status);
@@ -118,14 +191,15 @@ public final class LumiDiagnostics {
     private static final class Probe {final String jar; Problem failure; Probe(String jar){this.jar=jar;}}
     public static synchronized void began(VodConfig config,String jar){probes.put(config,new Probe(jar));}
     public static synchronized void failed(VodConfig config,String jar,Throwable error){
-        Probe p=probes.get(config);if(p!=null&&Objects.equals(jar,p.jar))p.failure=failure(error);
+        Probe p=probes.get(config);if(p!=null&&Objects.equals(jar,p.jar)){p.failure=failure(error,"unknown");LumiTrace.markFailure("jar",error);}
     }
     private static boolean loaded(String jar){
         if(jar==null||jar.isEmpty())return false;
         String h=BaseLoader.get().loadedHash(jar);
         return h!=null&&h.matches("(?i)[0-9a-f]{64}");
     }
-    static synchronized void describe(JsonObject out,VodConfig config) {
+    static synchronized void describe(JsonObject out,VodConfig config){describe(out,config,true);}
+    static synchronized void describe(JsonObject out,VodConfig config,boolean includeTLS) {
         Probe p=probes.get(config);
         Problem err=null; String state;
         if(p!=null&&p.jar!=null&&!p.jar.isEmpty()){
@@ -145,6 +219,6 @@ public final class LumiDiagnostics {
         }
         boolean ready="ready".equals(state)||"not_required".equals(state);
         out.addProperty("jarReady",ready);out.addProperty("jarState",state);
-        if(!ready){out.addProperty("jarError",err==null?"jar_unverified":err.code);if(err!=null)out.addProperty("detail",err.detail);}
+        if(!ready){out.addProperty("jarError",err==null?"jar_unverified":err.code);if(err!=null){out.addProperty("detail",err.detail);if(includeTLS&&err.tls!=null)out.add("tlsDiagnostic",err.tls);}}
     }
 }

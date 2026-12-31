@@ -11,7 +11,7 @@ import com.fongmi.android.tv.api.config.VodConfig;
 import java.util.*;
 /** Separate Leanback launcher; no touchscreen or Google services required. */
 public final class LumiBridgeActivity extends Activity {
-    private final Handler ui=new Handler(Looper.getMainLooper());private TextView status,code;private Button approveDevice;private LinearLayout box;
+    private final Handler ui=new Handler(Looper.getMainLooper());private TextView status,code;private Button approveDevice,diagnosticSwitch,diagnosticOpen;private LinearLayout box;
     private int dp(int n){return Math.round(getResources().getDisplayMetrics().density*n);}
     private void title(String s,int sp){TextView t=new TextView(this);t.setText(s);t.setTextSize(sp);t.setTextColor(Color.WHITE);box.addView(t);}
     private TextView info(){TextView v=new TextView(this);v.setTextSize(21);v.setTextColor(Color.WHITE);box.addView(v);return v;}
@@ -24,6 +24,17 @@ public final class LumiBridgeActivity extends Activity {
         btn("刷新 6 位配对码（10 分钟有效）",()->{LumiTrust.refresh();refresh();});
         approveDevice=btn("确认新配对设备的订阅控制权限",this::approveDevice);
         btn("管理旧版设备的可信订阅来源",this::manageSources);
+        diagnosticSwitch=btn("详细日志：关闭",()->{
+            boolean next=!LumiTrust.prefs().getBoolean("displayDiagnostics",false);
+            LumiTrust.prefs().edit().putBoolean("displayDiagnostics",next).apply();refresh();
+        });
+        diagnosticOpen=btn("查看脱敏诊断报告",()->{
+            if(!LumiTrust.prefs().getBoolean("displayDiagnostics",false))return;
+            ScrollView sc=new ScrollView(this);TextView report=new TextView(this);report.setTextSize(16);
+            report.setText(LumiTrace.localReport());report.setTextIsSelectable(true);sc.addView(report);
+            new AlertDialog.Builder(this).setTitle("本机诊断报告（仅临时数据）").setView(sc).setPositiveButton("关闭",null).show();
+        });
+
         btn("管理 / 撤销已配对设备",()->{Map<String,String> devices=LumiTrust.devices();String[] ids=devices.keySet().toArray(new String[0]),names=new String[ids.length];for(int x=0;x<ids.length;x++)names[x]=devices.get(ids[x])+" · "+grantLabel(ids[x]);
             if(names.length==0){Toast.makeText(this,"尚无配对设备",Toast.LENGTH_SHORT).show();return;}
             new AlertDialog.Builder(this).setTitle("选择要撤销的设备").setItems(names,(d,p)->confirm("撤销 "+names[p]+"？",()->LumiTrust.revoke(ids[p]))).setNegativeButton("返回",null).show();});
@@ -77,6 +88,10 @@ public final class LumiBridgeActivity extends Activity {
         status.setText("状态："+LumiBridgeService.state+"    地址："+LumiSources.lan()+"\n设备："+LumiBridgeService.deviceName()+"    已配对："+LumiTrust.devices().size()+"    保活："+(LumiTrust.prefs().getBoolean("wake",false)?"开启":"关闭")+"\n当前已同步订阅域名："+(current==null||current.isEmpty()?"无":current));
         String siteFailure = LumiSources.lastSiteFailure;
         if (!siteFailure.isEmpty()) status.append("\n最近片源错误：" + siteFailure);
+        boolean diagnostics=LumiTrust.prefs().getBoolean("displayDiagnostics",false);
+        diagnosticSwitch.setText("详细日志："+(diagnostics?"开启":"关闭"));
+        diagnosticOpen.setVisibility(diagnostics?android.view.View.VISIBLE:android.view.View.GONE);
+        if(diagnostics)status.append("\n最近诊断："+LumiTrace.localSummary());
         code.setText("配对码："+LumiTrust.display());
         int count=0;StringBuilder pending=new StringBuilder();
         for(Map.Entry<String,String> device:LumiTrust.devices().entrySet())if("pending".equals(LumiTrust.localGrant(device.getKey()))){

@@ -110,6 +110,63 @@ public final class BridgeContract{
         expect(!LumiTrust.auth(unfinished),"unfinished pairing cannot survive restart as legacy");
         clock.setLong(null,old);
     }
+    private void transportEvidence()throws Exception{
+        // Public synthetic certificate generated offline. No network and no corresponding private key in the package.
+        String der="MIIDFTCCAf2gAwIBAgIUBX3ZVL3vRDFZ2wZa9kvf6HdHEPwwDQYJKoZIhvcNAQELBQAwGjEYMBYGA1UEAwwPZml4dHVyZS5pbnZhbGlkMB4XDTI2MTIzMTA3MDQwMFoXDTI3MTIzMTA3MDQwMFowGjEYMBYGA1UEAwwPZml4dHVyZS5pbnZhbGlkMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvDAy87pesXWq+rgQpWDvDE5Pawpey3n3wFxCdX7B/VvSrCBu9xPxhifmGatKJt0EWX8Kr210tK2dB0twi2wIQBKs5rjXwO5yyfApO/EqOUVQqKbuGz0qk0IofecGYmrGYVAWQKWjbK5f5nlam08tVU79Xiqlmf4+Qd6uZ8KynZOll3F2VsXJ0rS+mtSNpBaSW5pJmyziDX5wEfe+wIwQdWQPjbfNa83hYPb1snBAAEfKjsveneT5fg5LgRI1O6UPC+yEigpK6v55OIeFtJws9sXhCFJI3GqWQDn1A3N7I25edCDmt94zl/PP6sTYGIF4BTqUBlZ/j05xRcKBnCL8VwIDAQABo1MwUTAdBgNVHQ4EFgQUhkRXTt0I0jzBx038CN96pch0ucswHwYDVR0jBBgwFoAUhkRXTt0I0jzBx038CN96pch0ucswDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEAOgmQigJ7qiekyPKWwz4WPgMHUqT4E3zLAP2sUGtQIM1ZsQaA2Hv01SDjo0M+aQPNcwQ+I7bbdRcQJRrKmt43q7bqBewBdsaFjYtbQw0cnykGi7elFUhCPd37cFPNVCDb5v0cRaqxVqwom+KrPcBxcHRYyLVOR957vvJO/YKoOvVHDrF7CK7e6ry5HnUyaTzs19AZglElZe/mYfIXE8CNNc6WZ/R9lp5noNZNLJLMEvc34/tu1PMS39PKeTJ44pSGS6rehIy34GoolkBBdTy50FwdtCVGRgaGWb2MzyBWnHYDVkUELFG+wo9kg/r2ZZXLZD/Abf0Naz/e9UnsheFHFw==";
+        java.security.cert.CertificateFactory factory=java.security.cert.CertificateFactory.getInstance("X.509");
+        java.security.cert.Certificate cert=factory.generateCertificate(new ByteArrayInputStream(java.util.Base64.getDecoder().decode(der)));
+        java.security.cert.CertPath cp=factory.generateCertPath(Collections.singletonList(cert));
+        String sensitive="https://secret.example/api/token?Cookie=private";
+        java.security.cert.CertPathValidatorException path=new java.security.cert.CertPathValidatorException(sensitive,null,cp,0,java.security.cert.PKIXReason.NO_TRUST_ANCHOR);
+        javax.net.ssl.SSLHandshakeException failed=new javax.net.ssl.SSLHandshakeException(sensitive);failed.initCause(path);
+        Class<?> ev=com.github.catvod.net.LumiTransportEvidence.class;
+        java.lang.reflect.Method route=ev.getDeclaredMethod("route",IOException.class,java.net.Proxy.class);route.setAccessible(true);
+        java.lang.reflect.Method hop=ev.getDeclaredMethod("hop",IOException.class,String.class,int.class,java.net.Proxy.class);hop.setAccessible(true);
+        route.invoke(null,failed,new java.net.Proxy(java.net.Proxy.Type.HTTP,java.net.InetSocketAddress.createUnresolved("proxy-private.invalid",8080)));
+        hop.invoke(null,failed,"actual-redirect.invalid",443,null);
+        LumiDiagnostics.Problem p=LumiDiagnostics.failure(new IllegalStateException("源插件校验信息获取失败",failed));
+        JsonObject t=p.tls;
+        expect(t.get("stage").getAsString().equals("jar_checksum")&&t.get("reason").getAsString().equals("NO_TRUST_ANCHOR"),"actual typed reason and checksum stage");
+        expect(t.get("hostDigest").getAsString().equals(LumiSignatures.hex(LumiTrust.hash("actual-redirect.invalid")))&&t.get("port").getAsInt()==443&&t.get("proxy").getAsString().equals("http"),"redirect-hop and actual proxy type evidence");
+        expect(t.get("certIndex").getAsInt()==0&&t.get("chainLength").getAsInt()==1&&t.getAsJsonArray("certs").size()==1,"reported actual certificate path count");
+        JsonObject one=t.getAsJsonArray("certs").get(0).getAsJsonObject();
+        expect(one.get("sha256").getAsString().equals("82b21da8b284f958e90bd0fccaa62714f15e9b802750b22fcd5242dee7d8b6ba")
+                &&one.get("notAfter").getAsLong()>one.get("notBefore").getAsLong(),"certificate fingerprint and validity");
+        expect(t.has("deviceTime")&&t.get("api").getAsInt()==30&&!t.toString().contains("actual-redirect")&&!t.toString().contains("proxy-private")&&!t.toString().contains("secret")&&!t.toString().contains("fixture.invalid"),"privacy and device clock context");
+        javax.net.ssl.SSLHandshakeException malformed=new javax.net.ssl.SSLHandshakeException(sensitive);
+        hop.invoke(null,malformed,sensitive,443,null);
+        expect(!LumiDiagnostics.failure(malformed).tls.has("hostDigest")&&!LumiDiagnostics.failure(malformed).tls.has("chainLength"),"malformed host and unavailable chain omitted");
+    }
+    private void diagnosticJournal(String token,String site)throws Exception{
+        String route="/lumi/"+token+"/";String sensitive="https://private.invalid/secret?Cookie=secret";
+        JsonObject old=request(Method.GET,route+"status","");
+        expect(old.getAsJsonArray("diagnosticJournal").size()>0,"authenticated journal accessible before later failures");
+        LumiTrust.refresh();String other=pair(LumiTrust.display());
+        JsonObject otherStatus=request(Method.GET,"/lumi/"+other+"/status","");
+        expect(otherStatus.getAsJsonArray("diagnosticJournal").size()==0&&!otherStatus.has("tlsDiagnostic"),"journal is not shared across paired devices");
+        params.clear();params.put("t","plugin-tls");
+        JsonObject failure=request(Method.GET,site,"");
+        expect(status==500&&failure.getAsJsonObject("tlsDiagnostic").get("stage").getAsString().equals("plugin"),"site failure returns TLS metadata");
+        JsonObject mine=request(Method.GET,route+"status","");
+        expect(mine.has("tlsDiagnostic")&&mine.get("lastSiteFailure").getAsString().startsWith("plugin_tls"),"owner status includes last site TLS");
+        otherStatus=request(Method.GET,"/lumi/"+other+"/status","");
+        expect(otherStatus.get("lastSiteFailure").getAsString().isEmpty()&&!otherStatus.has("tlsDiagnostic"),"site diagnostic isolated by paired device");
+        try(LumiTrace.Scope scope=LumiTrace.request(token,sensitive)){LumiTrace.error(sensitive);LumiTrace.failure(new IllegalStateException(sensitive));}
+        for(int i=0;i<40;i++)request(Method.GET,site,"");
+        JsonArray journal=request(Method.GET,route+"status","").getAsJsonArray("diagnosticJournal");
+        String json=journal.toString();expect(journal.size()<=64&&json.getBytes(StandardCharsets.UTF_8).length<=24576,"bounded diagnostic ring and payload");
+        expect(!json.contains(token)&&!json.contains(sensitive)&&!json.contains("private")&&!json.contains("Cookie")&&!json.contains("secret"),"journal schema never exports raw exception messages/credentials");
+        boolean correlated=false;String previous=null;for(JsonElement item:journal){
+            JsonObject row=item.getAsJsonObject();String id=row.get("id").getAsString();
+            expect(id.matches("[0-9a-f]{16}")&&row.has("at"),"non-secret correlation id and timestamp");
+            if(id.equals(previous)&&row.get("event").getAsString().equals("failure"))correlated=true;
+            previous=id;
+        }
+        expect(correlated,"request start and failure retain correlation");
+        LumiTrust.revoke(LumiTrust.enc(LumiTrust.hash(other)));
+        expect(LumiTrace.journal(other).size()==0,"revoked journal discarded");
+        params.clear();
+    }
     void run()throws Exception{
         LumiBridgeService.active=true;
         VodConfig.empty=true;LumiSources.restoreIfEmpty();LumiSources.restoreIfEmpty();expect(VodConfig.restores==1,"restore saved once when empty");
@@ -234,6 +291,8 @@ public final class BridgeContract{
         peer="192.168.1.9";headers.put("Origin","null");request(Method.POST,path+"switch",httpBody);expect(status==403,"origin switch refused");headers.clear();
         host="not-local";request(Method.POST,path+"switch",httpBody);expect(status==403,"foreign Host switch refused");host="192.168.1.4:9978";
         LumiSources.SWITCH.acquire();try{request(Method.POST,path+"switch",httpBody);expect(status==409,"switch mutex");}finally{LumiSources.SWITCH.release();}
+        transportEvidence();
+        diagnosticJournal(t,site);
         signedGrant(t);
         android.os.SystemClock.class.getField("offset").setLong(null,61000);
         boolean full=true;for(int i=0;i<300;i++)full &= LumiTrust.proofs(challenge,endpoint)!=null;

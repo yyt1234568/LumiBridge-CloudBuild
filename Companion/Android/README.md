@@ -1,4 +1,4 @@
-# LumiBridge 0.5.2（Build 16）：安卓电视解析节点
+# LumiBridge 0.5.2（Build 17）：安卓电视解析节点
 
 本目录是 [LuckyWDGS/YingShiCang](https://github.com/LuckyWDGS/YingShiCang) 的 **独立 TV 安装包源码补丁**，不是原版 APK 自带的服务。包名 `com.lumi.bridge.tv`，Java 命名空间保持上游兼容。不会覆盖原影视仓，不需要 Google 服务、root 或实体 Apple TV。针对可安装兼容 Android APK 的 ARM 电视或电视盒子；电视品牌名称本身不代表其系统开放 APK 或一定允许后台运行。
 
@@ -24,7 +24,7 @@ cd /path/to/YingShiCang
 ./gradlew :app:assembleLeanbackDebug --console=plain
 ```
 
-`verify_android.py` 使用真实 JDK17、Android API30 android.jar、NanoHTTPD 2.3.1 和 Gson 编译全部七个产品 Java 文件。其上游接口桩与真实 API 签名对齐，JVM 测试使用内存首选项、时钟/设备替身和离线数据；**不代表 APK 构建或真机测试**。依赖位置可用 `--jdk --android --nano --gson` 指定，或设 JAVA_HOME / ANDROID_JAR / NANOHTTPD_JAR / GSON_JAR；脚本不自动下载。APK 通常位于 `app/build/outputs/apk/leanback/debug/`。独立包、独立应用数据；正式分发仍需自有签名并按上游许可证提供源码。
+`verify_android.py` 使用真实 JDK17、Android API30 android.jar、NanoHTTPD 2.3.1 和 Gson 编译全部九个产品 Java 文件（含 catvod transport helper）。其上游接口桩与真实 API 签名对齐，JVM 测试使用内存首选项、时钟/设备替身和离线数据；**不代表 APK 构建或真机测试**。依赖位置可用 `--jdk --android --nano --gson` 指定，或设 JAVA_HOME / ANDROID_JAR / NANOHTTPD_JAR / GSON_JAR；脚本不自动下载。APK 通常位于 `app/build/outputs/apk/leanback/debug/`。独立包、独立应用数据；正式分发仍需自有签名并按上游许可证提供源码。
 
 完整 APK 的要求以 [对应上游构建说明](https://github.com/LuckyWDGS/YingShiCang/blob/d46ad2509ac3e95d7458462de792a5d90bee2e02/docs/build.md) 为准：JDK21、Python3.10、platform android-37、build-tools 36、Gradle 9.9.3 / AGP 9.5.3、定制 Media3 1.11.1-ysc 本地 Maven 包及双 ARM 原生库、相应 NDK/CMake 和 Chaquopy。验证机已找到 JDK17、SDK30 和 Build Tools 30.0.1，未找到满足这次上游构建所需的完整上述组合，未生成 APK。未实测具体电视 OEM 的配对、mDNS、升级、自启、休眠保活或第三方插件兼容性。
 
@@ -62,3 +62,12 @@ JSON 中包含回环 URL 的字段统一把本机 `127.0.0.1` / `localhost` 的�
 - 已授信设备每次从 switchChallenge 获取 128 位随机、有效期 60 秒的 nonce，签名 UTF-8 `LumiBridge-switch-v2\n<base64url(SHA256(token))>\n<nonce>\n<base64url(SHA256(url))>`。严格核对实际收到的订阅原字符串；nonce 绑定到对应已授信设备、验证成功后一次性消耗。每台设备最多 8 个未用挑战、每分钟最多 24 次发放；签名不能跨设备、篡改地址、重放或在撤销之后使用。放行后进入已有 URL 合法性校验、互斥与主线程流程，最终激活前复核设备授权。
 - 私钥不交给安卓，已授信的公开密钥保存在安卓应用私有设置，配对 token 仍只保存摘要。与旧 HTTP bearer 相比，签名额外阻止监听/篡改切源权限，但 LAN HTTP 并不提供其他数据（例如播放内容/订阅地址）的保密性或完整性；仅在可信 LAN 使用。未提供插件沙箱。
 - TLS 失败保留最具体可识别的 SSL/证书异常类，不再因内层未知异常而退化为 Exception。只输出约定 `(TLS certificate_expired|certificate_not_yet_valid|certificate_trust|hostname|protocol|https_downgrade|proxy|unknown)`。上游 JAR/校验下载已经启用系统证书与主机名验证、拒绝 HTTPS 降级；Build16 不关闭验证，也不会把 HTTPS 降级成 HTTP。实体安卓原故障的 TLS 精确根因待新版读取诊断确认。
+
+
+### Build 17：故障详细日志（默认不在界面显示）
+
+- 在安卓节点开启「详细日志」可查看最近诊断及脱敏报告。关闭时不显示，基本状态、配对与撤销操作仍可用。日志仅在内存中暂存，重启清空，不自动上传，不保存原 URL、代理地址或证书原文。
+- /status 自 Build 17 提供已配对设备的 diagnosticContext（API、时刻、构建号）和 diagnosticJournal。待确认设备没有详细日志权限。每台设备最多 64 条事件且输出 UTF-8 JSON 不超过 24 KiB，撤销后对应日志丢弃。id 是非凭据关联标识（16 位十六进制），at 为 UTC epoch 秒、stage/event/result 白名单、ms 为单阶段耗时，http 数字是该阶段实际 HTTP（若可获知），causes 标准异常类型最多8；JAR 缓存实际摘要匹配时标注 digestMatch，JAR 主包实证状态由 jarState/jarReady 表达。
+- 上游 VodConfig 实际加载线程、配置阶段、JAR 校验/下载/入口初始化与可信缓存选择均接入同一切源关联标识。待加载插件的首页/分类/搜索/详情/播放请求有各自关联标识。未进入桥接处理的外部请求不会污染已配对设备日志，插件自行启动的异步任务若无法安全关联则不擅自归属某设备。
+- TLS tlsDiagnostic 指明 stage（jar_checksum、jar_download、plugin、unknown），hostDigest 是实际失败 HTTPS 重定向节点的规范主机 SHA256，而非订阅域名；保留数值端口及连接尝试实际 proxy 类型（direct/http/socks/unknown），不回传代理地址。reason 为标准 CertPathValidatorException BasicReason/PKIXReason 名称或 UNKNOWN；当路径可获得时给出 certIndex、chainLength 与最多 8 个证书的 SHA256、有效期（秒）。路径缺失就不杜撰证书数据；链长度少不代表一定缺少中间证书。
+- NO_TRUST_ANCHOR: 核对电视系统日期、系统 CA 更新、代理或 VPN 是否拦截 TLS；如服务端链不完整请服务商补齐由系统信任的完整链。EXPIRED/NOT_YET_VALID: 核对时钟并要求服务端更新过期证书。其余 reason 或 UNKNOWN 则依证据处理，不关闭证书验证，不能盲目添加根证书。实际失败连接由已有严格 TLS 验证流程提供诊断，不发起信任所有证书的第二次探测。

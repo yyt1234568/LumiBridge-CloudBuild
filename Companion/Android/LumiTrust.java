@@ -71,6 +71,7 @@ final class LumiTrust {
         return match;
     }
     static synchronized boolean auth(String t){return deviceId(t)!=null;}
+    static synchronized String traceOwner(String t){String id=deviceId(t);return "pending".equals(grantForId(id))?null:id;}
     private static String grantForId(String id){
         if(id==null)return "missing";
         if(!prefs().contains(PUB+id))return "legacy";
@@ -89,7 +90,7 @@ final class LumiTrust {
     }
     static synchronized void revoke(String key){
         SharedPreferences.Editor e=prefs().edit();for(String k:validDevices().keySet())if(key==null||key.equals(k)){
-            e.remove(DEV+k).remove(PUB+k).remove(GRANT+k);pending.remove(k);challenges.remove(k);challengeCalls.remove(k);
+            e.remove(DEV+k).remove(PUB+k).remove(GRANT+k);pending.remove(k);challenges.remove(k);challengeCalls.remove(k);LumiTrace.forget(k);
         }
         e.commit();LumiSources.clearGrants();
     }

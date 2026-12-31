@@ -8,7 +8,7 @@ import os
 
 HERE = Path(__file__).resolve().parent
 PACKAGE = "com.fongmi.android.tv.server.process"
-NAMES = ["LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
+NAMES = ["LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
 
 def edit_once(text, old, new):
     if text.count(new) == 1: return text
@@ -43,7 +43,100 @@ def prepare(root, check=False):
     v=edit_once(v,begin,begin+'\n        '+PACKAGE+'.LumiDiagnostics.began(this, spider);')
     caught='} catch (RuntimeException e) {\n            part("jar");'
     v=edit_once(v,caught,caught+'\n            '+PACKAGE+'.LumiDiagnostics.failed(this, spider, e);')
+    trace=PACKAGE+".LumiTrace"
+    create='VodConfig next = new VodConfig().config(config);'
+    v=edit_once(v,create,create+'\n        '+trace+'.associate(next);')
+    step='private void step(String name) {\n        stage = name;'
+    v=edit_once(v,step,step+'\n        '+trace+'.phase(name);')
+    # Keep the original load logic, but carry the request context into its actual worker thread.
+    load='protected void load(Config config) throws Throwable {'
+    v=edit_once(v,load,load+f"""
+        try ({trace}.Scope lumiScope={trace}.config(this)) {{
+            try {{ lumiLoad(config); lumiScope.success(); }}
+            catch(Throwable failure) {{ lumiScope.fail(failure); throw failure; }}
+        }}
+    }}
+    private void lumiLoad(Config config) throws Throwable {{""")
     planned[vod]=v
+
+    # Existing source remains the authority; these wrappers only emit bounded metadata.
+    jar=file("app/src/main/java/com/fongmi/android/tv/api/loader/JarLoader.java")
+    j=jar.read_text()
+    for signature,wrapper in [
+        ('private static String checksum(String declared) {',f"""private static String checksum(String declared) {{
+        try ({trace}.Span span={trace}.span("jar_checksum")) {{
+            try {{ String value=lumiChecksum(declared);span.success();return value; }}
+            catch(RuntimeException | Error failure) {{ span.fail(failure);throw failure; }}
+        }}
+    }}
+    private static String lumiChecksum(String declared) {{"""),
+        ('private void fetch(String key, String address, String md5, JarArtifact.Loader loader) {',f"""private void fetch(String key, String address, String md5, JarArtifact.Loader loader) {{
+        try ({trace}.Span span={trace}.span("jar_download")) {{
+            try {{ lumiFetch(key,address,md5,loader);span.success(); }}
+            catch(RuntimeException | Error failure) {{ span.fail(failure);throw failure; }}
+        }}
+    }}
+    private void lumiFetch(String key, String address, String md5, JarArtifact.Loader loader) {{"""),
+        ('private void invokeInit(DexClassLoader loader, String pack) {',f"""private void invokeInit(DexClassLoader loader, String pack) {{
+        try ({trace}.Span span={trace}.span("jar_init")) {{
+            try {{ lumiInvokeInit(loader,pack);span.success(); }}
+            catch(RuntimeException | Error failure) {{ span.fail(failure);throw failure; }}
+        }}
+    }}
+    private void lumiInvokeInit(DexClassLoader loader, String pack) {{""")]:
+        j=edit_once(j,signature,wrapper)
+    cached='if (sha != null) {\n                load(key, target, sha);'
+    j=edit_once(j,cached,cached+'\n                '+trace+'.cache("cache_preferred_verified",true);')
+    planned[jar]=j
+    artifact=file("app/src/main/java/com/fongmi/android/tv/api/loader/JarArtifact.java")
+    art=artifact.read_text()
+    for old,extra in [
+        ('loader.load(target, sha);\n            mark(marker, sha, identity, now);','loader.load(target, sha);\n            '+trace+'.cache("cache_matching_md5",true);\n            mark(marker, sha, identity, now);'),
+        ('validate(staged, expectedMd5);\n                    downloaded = true;','validate(staged, expectedMd5);\n                    '+trace+'.cache("artifact_validated",!expectedMd5.isEmpty());\n                    downloaded = true;'),
+        ('loader.load(target, sha);\n                    return; // A fallback never renews its own age.','loader.load(target, sha);\n                    '+trace+'.cache("cache_fallback_verified",true);\n                    return; // A fallback never renews its own age.')]:
+        art=edit_once(art,old,extra)
+    art=edit_once(art,'failure = e;','failure = e;\n                    '+trace+'.markFailure("jar_download",e);')
+    planned[artifact]=art
+
+    # Verified clients alone attach safe route evidence to the existing thrown exception.
+    # The actual redirect hop is available here; the initial Call.request URL may differ.
+    netbase="catvod/src/main/java/com/github/catvod/net/"
+    http=file(netbase+"OkHttp.java");h=http.read_text()
+    h=edit_once(h,'get().verified = builder.build();','get().verified = builder.eventListenerFactory(NetTrace.VERIFIED_FACTORY).build();')
+    h=edit_once(h,'private static final class VerifiedHttps {','static final class VerifiedHttps {\n        // Package-local marker only; certificate verification remains unchanged.')
+    planned[http]=h
+    nt=file(netbase+"NetTrace.java");ntr=nt.read_text()
+    factory='public static final EventListener.Factory FACTORY = call -> ACTIVE.isEmpty() ? EventListener.NONE : new NetTrace(call, new ArrayList<>(ACTIVE));'
+    ntr=edit_once(ntr,factory,factory+'\n    public static final EventListener.Factory VERIFIED_FACTORY = call -> { NetTrace trace=new NetTrace(call,new ArrayList<>(ACTIVE));trace.lumiVerified=true;return trace; };\n    private boolean lumiVerified;')
+    anchor='public void connectFailed(Call call, InetSocketAddress address, Proxy proxy, Protocol protocol, IOException ioe) {'
+    ntr=edit_once(ntr,anchor,anchor+'\n        if(lumiVerified) LumiTransportEvidence.route(ioe,proxy);')
+    ntr=edit_once(ntr,'finish(reason(ioe), true);','if(!recordings.isEmpty()) finish(reason(ioe), true);')
+    planned[nt]=ntr
+    redirect=file(netbase+"ProxyRedirectInterceptor.java");rd=redirect.read_text()
+    anchor='Response response = restoreLocation(routed.proceed(request));'
+    rd=edit_once(rd,anchor,'''Response response;
+            try { response = restoreLocation(routed.proceed(request)); }
+            catch(IOException failure) {
+                if(request.tag(OkHttp.VerifiedHttps.class)!=null && request.url().isHttps())
+                    LumiTransportEvidence.hop(failure,request.url().host(),request.url().port(),routed.getProxy());
+                throw failure;
+            }''')
+    anchor='if (!chain.getFollowRedirects()) return chain.proceed(chain.request());'
+    rd=edit_once(rd,anchor,'''if (!chain.getFollowRedirects()) {
+            Request direct=chain.request();
+            try { return chain.proceed(direct); }
+            catch(IOException failure) {
+                if(direct.tag(OkHttp.VerifiedHttps.class)!=null && direct.url().isHttps())
+                    LumiTransportEvidence.hop(failure,direct.url().host(),direct.url().port(),chain.getProxy());
+                throw failure;
+            }
+        }''')
+    planned[redirect]=rd
+    transport=file(netbase+"LumiTransportEvidence.java")
+    value=(HERE/"LumiTransportEvidence.java").read_text()
+    if transport.exists() and transport.read_text()!=value:raise ValueError("目标已有不同版本："+transport.name)
+    planned[transport]=value
+
 
     m=manifest.read_text();permissions=['FOREGROUND_SERVICE','FOREGROUND_SERVICE_CONNECTED_DEVICE','CHANGE_WIFI_MULTICAST_STATE','RECEIVE_BOOT_COMPLETED','WAKE_LOCK','POST_NOTIFICATIONS']
     for p in permissions:
