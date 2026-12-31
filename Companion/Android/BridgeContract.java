@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package com.fongmi.android.tv.server.process;
+import com.google.gson.*;
+import com.fongmi.android.tv.api.config.VodConfig;
+import com.fongmi.android.tv.source.SourceManager;
+import fi.iki.elonen.NanoHTTPD;
+import fi.iki.elonen.NanoHTTPD.*;
+import java.io.*;
+import java.lang.reflect.Field;
+import java.lang.reflect.Proxy;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import javax.crypto.*;
+import javax.crypto.spec.SecretKeySpec;
+public final class BridgeContract{
+    int tests;String peer="192.168.1.9",host="192.168.1.4:9978";Map<String,String> headers=new HashMap<>(),params=new HashMap<>();int status;
+    void expect(boolean ok,String name){if(!ok)throw new AssertionError(name);tests++;}
+    IHTTPSession session(Method method,String body){byte[] bytes=body.getBytes(StandardCharsets.UTF_8);Map<String,String> h=new HashMap<>(headers);h.put("host",host);h.put("content-type","application/json");h.put("content-length",""+bytes.length);InputStream in=new ByteArrayInputStream(bytes);return (IHTTPSession)Proxy.newProxyInstance(getClass().getClassLoader(),new Class[]{IHTTPSession.class},(p,m,a)->{switch(m.getName()){
+        case "getHeaders":return h;case "getInputStream":return in;case "getRemoteIpAddress":return peer;case "getMethod":return method;case "getParms":return params;case "getQueryParameterString":return "file=safe";default:throw new AssertionError(m);}});}
+    JsonObject request(Method m,String path,String body)throws Exception{Response r=new LumiSources().doResponse(session(m,body),path,null);status=r.getStatus().getRequestStatus();InputStream in=r.getData();ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] buf=new byte[128];int n;while((n=in.read(buf))>=0)out.write(buf,0,n);r.close();return new JsonParser().parse(out.toString("UTF-8")).getAsJsonObject();}
+    String pair(String c)throws Exception{return request(Method.POST,"/lumi/pair","{\"code\":\""+c+"\",\"deviceName\":\"QA TV\"}").get("token").getAsString();}
+    void run()throws Exception{
+        LumiBridgeService.active=true;
+        for(String p:new String[]{"10.0.0.1","192.168.1.9","172.16.0.3","172.31.0.3","::ffff:192.168.1.9","::ffff:c0a8:0109","0:0:0:0:0:ffff:c0a8:0109"})expect(!LumiTrust.ipv4(p).isEmpty(),"private "+p);
+        for(String p:new String[]{null,"127.0.0.1","localhost","::1","192.168.1.999","192.168.01.1","172.32.1.1","169.254.1.2","8.8.8.8","fe80::aa","::c0a8:0109"})expect(LumiTrust.ipv4(p).isEmpty(),"reject "+p);
+        LumiTrust.refresh();String code=LumiTrust.display(),wrong=code.equals("111111")?"222222":"111111";
+        request(Method.GET,"/lumi/pair","");expect(status==200&&LumiTrust.devices().isEmpty(),"nonmutating GET pair");
+        headers.put("OrIgIn","");request(Method.POST,"/lumi/pair","{}");expect(status==403,"Origin present even empty");headers.clear();
+        peer="8.8.8.8";request(Method.GET,"/lumi/pair","");expect(status==403,"external");peer="::ffff:192.168.1.9";
+        host="public.example";request(Method.GET,"/lumi/pair","");expect(status==403,"foreign host");host="192.168.1.4:9978";
+        for(int i=0;i<5;i++){request(Method.POST,"/lumi/pair","{\"code\":\""+wrong+"\",\"deviceName\":\"unit\"}");expect(status==403,"bad code");}
+        request(Method.POST,"/lumi/pair","{\"code\":\""+code+"\",\"deviceName\":\"unit\"}");expect(status==403,"locked on fifth");
+        LumiTrust.refresh();code=LumiTrust.display();String t=pair(code),path="/lumi/"+t+"/";expect(t.matches("[A-Za-z0-9_-]{32}"),"32 char token");
+        expect(!LumiTrust.prefs().getAll().toString().contains(t)&&LumiTrust.devices().size()==1,"digest only persistent");
+        request(Method.POST,"/lumi/pair","{\"code\":\""+code+"\",\"deviceName\":\"QA TV\"}");expect(status==403,"one-time code");
+        String challenge="0123456789abcdef0123456789abcdef",endpoint=host;
+        JsonObject id=request(Method.POST,"/lumi/identity","{\"challenge\":\""+challenge+"\",\"endpoint\":\""+endpoint+"\"}");Mac mac=Mac.getInstance("HmacSHA256");mac.init(new SecretKeySpec(LumiTrust.hash(t),"HmacSHA256"));
+        expect(id.getAsJsonArray("proofs").get(0).getAsString().equals(LumiTrust.enc(mac.doFinal(("LumiBridge-identity-v1\n"+challenge+"\n"+endpoint).getBytes(StandardCharsets.US_ASCII)))),"identity proof binding");
+        request(Method.POST,"/lumi/identity","{\"challenge\":\""+challenge+"\",\"endpoint\":\"10.0.0.2:1\"}");expect(status==400,"identity wrong endpoint");
+        expect(request(Method.GET,path+"status","").get("siteCount").getAsInt()==1,"status and skip null site");
+        JsonObject cfg=request(Method.GET,path+"config","");expect(cfg.has("lives")&&cfg.has("rules")&&cfg.has("parses"),"config fields");
+        JsonArray liveGroups=cfg.getAsJsonArray("lives").get(0).getAsJsonObject().getAsJsonArray("groups");expect(liveGroups.size()==1,"protected group not published");expect(liveGroups.get(0).getAsJsonObject().getAsJsonArray("channels").get(0).getAsJsonObject().getAsJsonArray("urls").size()==1,"inline playable channel");
+        JsonObject row=cfg.getAsJsonArray("sites").get(0).getAsJsonObject();expect(row.get("type").getAsInt()==4,"type 3 -> 4");
+        String site=path+row.get("api").getAsString().substring(2);
+        params.put("t","1");params.put("ext","");expect(request(Method.GET,site,"").get("filters").getAsInt()==0,"empty ext");
+        params.put("ext","bnVsbA");expect(request(Method.GET,site,"").get("filters").getAsInt()==0,"decoded null map");
+        params.clear();params.put("play","fixture");JsonObject play=request(Method.GET,site,"");
+        expect(play.get("url").getAsString().equals("http://"+host+"/proxy?file=safe"),"localhost media rewritten");expect(play.getAsJsonObject("header").get("User-Agent").getAsString().equals("Fixture"),"media header");
+        expect(LumiSources.upstreamAllowed(session(Method.GET,""),"/proxy"),"only minted upstream URL");
+        expect(!LumiSources.upstreamAllowed(session(Method.GET,""),"/action"),"upstream management stays private");peer="10.0.0.9";expect(!LumiSources.upstreamAllowed(session(Method.GET,""),"/proxy"),"proxy peer isolation");peer="192.168.1.9";
+        JsonElement escaped=new JsonParser().parse("{\"u\":\"http:\\/\\/localhost:6234\\/proxy?x=1\"}");expect(LumiSources.rewrite(escaped,"http://"+host,peer).getAsJsonObject().get("u").getAsString().equals("http://"+host+"/proxy?x=1"),"escaped JSON");
+        request(Method.GET,path+"switch","");expect(status==200&&SourceManager.changes==0,"GET switch no changes");
+        String url="https://fixtures.example/new";request(Method.POST,path+"switch","{\"url\":\""+url+"\"}");expect(status==409&&SourceManager.changes==0,"first switch approval");
+        expect(!LumiTrust.approve("https://different.example/"),"approval bound to address");expect(LumiTrust.approve(url),"approve exact source");
+        JsonObject sw=request(Method.POST,path+"switch","{\"url\":\""+url+"\"}");expect(status==200&&SourceManager.changes==1&&sw.get("config").getAsString().equals(path+"config"),"callback switch");
+        String httpURL="http://fixtures.example:8080/path-token?secret=fixture-secret";
+        JsonObject httpInput=new JsonObject();httpInput.addProperty("url",httpURL);String httpBody=httpInput.toString();
+        request(Method.POST,"/lumi/invalid-token/switch",httpBody);expect(status==404&&SourceManager.changes==1,"HTTP requires paired token");
+        request(Method.POST,path+"switch",httpBody);expect(status==409&&SourceManager.changes==1&&httpURL.equals(LumiTrust.pending()),"HTTP first switch requires local approval");
+        String approval=LumiSources.subscriptionApprovalMessage(httpURL);
+        expect(approval.contains("明文 HTTP")&&approval.contains("未加密")&&approval.contains("fixtures.example:8080"),"cleartext approval warning");
+        expect(!approval.contains("path-token")&&!approval.contains("fixture-secret")&&!approval.contains("?secret"),"approval hides URL secrets");
+        expect(!LumiSources.subscriptionApprovalMessage("https://fixtures.example/").contains("明文 HTTP"),"HTTPS approval not marked cleartext");
+        expect(!LumiTrust.approve(httpURL+"-different"),"HTTP approval bound to exact URL");
+        for(String invalid:new String[]{"file:///etc/example","ftp://fixtures.example/new","javascript:alert(1)","http://user:pw@fixtures.example/new","https://user@fixtures.example/","http://fixtures.example/new#secret","https://fixtures.example#","http:///missing-host","http:opaque","https://fixtures.example:0/","http://fixtures.example:65536/","http://fixtures.example:/","http://fixtures.example:abc/","http://fixtures.example/non valid","http://fixtures.example/%bad%"," http://fixtures.example/","http://fixtures.example/\n"}){
+            JsonObject body=new JsonObject();body.addProperty("url",invalid);
+            request(Method.POST,path+"switch",body.toString());
+            expect(status==400&&SourceManager.changes==1&&httpURL.equals(LumiTrust.pending()),"invalid URL rejected without altering pending request");
+        }
+        expect(LumiTrust.approve(httpURL),"approve exact HTTP source");
+        JsonObject httpSwitch=request(Method.POST,path+"switch",httpBody);
+        expect(status==200&&SourceManager.changes==2&&httpSwitch.get("config").getAsString().equals(path+"config"),"HTTP callback switch");
+        expect(httpURL.equals(SourceManager.lastSavedURL),"HTTP URL forwarded unchanged after approval");
+        expect(!LumiTrust.prefs().getAll().toString().contains("fixture-secret"),"HTTP approval persisted as digest only");
+        expect("HTTP://fixtures.example:65535/new".equals(LumiSources.checkedURL("HTTP://fixtures.example:65535/new")),"HTTP scheme case insensitive and port boundary");
+        expect("https://fixtures.example/one".equals(LumiSources.checkedURL("https://fixtures.example/one")),"HTTPS remains allowed");
+        Field clockOffset=android.os.SystemClock.class.getField("offset");
+        long originalOffset=clockOffset.getLong(null);
+        try{
+            clockOffset.setLong(null,originalOffset+60_000L);
+            long windowStart=android.os.SystemClock.elapsedRealtime();
+            for(int i=1;i<=120;i++){
+                List<String> proofs=LumiTrust.proofs(challenge,endpoint);
+                expect(proofs!=null&&!proofs.isEmpty(),"identity burst proof "+i);
+            }
+            expect(android.os.SystemClock.elapsedRealtime()-windowStart<60_000L,"identity burst fits in one window");
+        }finally{clockOffset.setLong(null,originalOffset);}
+        LumiTrust.refresh();String second=pair(LumiTrust.display());LumiTrust.revoke(LumiTrust.enc(LumiTrust.hash(t)));request(Method.GET,path+"status","");expect(status==404&&LumiTrust.auth(second),"single revocation");
+        LumiTrust.revoke(null);expect(!LumiTrust.auth(second)&&LumiTrust.devices().isEmpty(),"revoke all");
+        LumiTrust.refresh();String exp=LumiTrust.display();android.os.SystemClock.class.getField("offset").setLong(null,600001);expect(LumiTrust.pair(exp,"timed-out")==null,"code expires in 10 minutes");
+        LumiBridgeService.active=false;request(Method.GET,"/lumi/pair","");expect(status==403,"service stopped");
+        System.out.println("PASS: "+tests+" JVM bridge assertions (private IP, pairing, 5-failure lock, identity, routes, switching, rewriting, revoke).");
+    }
+    public static void main(String[] a)throws Exception{new BridgeContract().run();}
+}

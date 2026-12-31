@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package com.fongmi.android.tv.server.process;
+import android.util.Base64;
+import android.os.SystemClock;
+import com.fongmi.android.tv.api.SiteApi;
+import com.fongmi.android.tv.api.config.*;
+import com.fongmi.android.tv.bean.*;
+import com.fongmi.android.tv.impl.Callback;
+import com.fongmi.android.tv.source.SourceManager;
+import com.fongmi.android.tv.server.Server;
+import com.fongmi.android.tv.server.impl.Process;
+import com.google.gson.*;
+import com.google.gson.reflect.TypeToken;
+import fi.iki.elonen.NanoHTTPD;
+import fi.iki.elonen.NanoHTTPD.IHTTPSession;
+import fi.iki.elonen.NanoHTTPD.Response;
+import fi.iki.elonen.NanoHTTPD.Response.Status;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.io.InputStream;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.regex.*;
+
+public final class LumiSources implements Process {
+    static final Gson JSON=new Gson();
+    static final Semaphore SLOTS=new Semaphore(5),SWITCH=new Semaphore(1);
+    static final Pattern LOOP=Pattern.compile("(?i)http://(?:127\\.0\\.0\\.1|localhost):[0-9]{1,5}/");
+    private static final Map<String,Long> grants=new LinkedHashMap<>();
+    static synchronized void clearGrants(){grants.clear();}
+    private static synchronized void grant(String peer,String url){
+        try{URI u=new URI(url);if(!"/proxy".equals(u.getRawPath())&&!u.getRawPath().startsWith("/proxy/"))return;
+            if(grants.size()>=256)grants.remove(grants.keySet().iterator().next());
+            grants.put(peer+" "+u.getRawPath()+"?"+(u.getRawQuery()==null?"":u.getRawQuery()),SystemClock.elapsedRealtime()+600000);}
+        catch(Exception ignored){}
+    }
+    public static synchronized boolean upstreamAllowed(IHTTPSession s,String path){
+        String raw=s.getRemoteIpAddress();if("127.0.0.1".equals(raw)||"::1".equals(raw)||"0:0:0:0:0:0:0:1".equals(raw))return true;
+        if(!LumiBridgeService.active||s.getMethod()!=NanoHTTPD.Method.GET||hasOrigin(s))return false;
+        String peer=LumiTrust.ipv4(raw);if(peer.isEmpty())return false;
+        String key=peer+" "+path+"?"+(s.getQueryParameterString()==null?"":s.getQueryParameterString());
+        Long end=grants.get(key);return end!=null&&SystemClock.elapsedRealtime()<end;
+    }
+    public boolean isRequest(IHTTPSession s,String p){return p.startsWith("/lumi/");}
+    static boolean hasOrigin(IHTTPSession s){for(String key:s.getHeaders().keySet())if("origin".equalsIgnoreCase(key))return true;return false;}
+    static String header(IHTTPSession s,String key){for(Map.Entry<String,String> v:s.getHeaders().entrySet())if(key.equalsIgnoreCase(v.getKey()))return v.getValue();return "";}
+    static Response reply(Status status,String body){Response r=NanoHTTPD.newFixedLengthResponse(status,"application/json; charset=utf-8",body);r.addHeader("Cache-Control","no-store");r.addHeader("Referrer-Policy","no-referrer");r.addHeader("X-Content-Type-Options","nosniff");return r;}
+    static Response error(Status status,String id){return reply(status,"{\"ok\":false,\"error\":\""+id+"\"}");}
+    static Response ok(JsonObject j){j.addProperty("ok",true);return reply(Status.OK,j.toString());}
+    static String lan(){String u=Server.get().getLanAddress();if(u==null||u.isEmpty())return "";try{URI v=URI.create(u);return "http".equals(v.getScheme())&&!LumiTrust.ipv4(v.getHost()).isEmpty()&&v.getPort()>0&&v.getPort()<=65535&&v.getRawUserInfo()==null?"http://"+v.getHost()+":"+v.getPort():"";}catch(Exception e){return "";}}
+    static String label(String x){return LumiTrust.enc(x.getBytes(StandardCharsets.UTF_8));}
+    static JsonObject body(IHTTPSession s)throws Exception {
+        if(!header(s,"content-type").split(";",2)[0].trim().equalsIgnoreCase("application/json")||!header(s,"transfer-encoding").isEmpty())throw new IllegalArgumentException();
+        String len=header(s,"content-length");if(len==null||!len.matches("[1-9][0-9]{0,3}"))throw new IllegalArgumentException();int n=Integer.parseInt(len);if(n>8192)throw new IllegalArgumentException();
+        byte[] b=new byte[n];InputStream in=s.getInputStream();for(int p=0;p<n;){int count=in.read(b,p,n-p);if(count<1)throw new IllegalArgumentException();p+=count;}
+        return new JsonParser().parse(new String(b,StandardCharsets.UTF_8)).getAsJsonObject();
+    }
+    static String field(JsonObject j,String key){if(!j.has(key)||!j.get(key).isJsonPrimitive()||!j.getAsJsonPrimitive(key).isString())throw new IllegalArgumentException();return j.get(key).getAsString();}
+    static String text(String value,int max){if(value==null||value.trim().isEmpty()||value.length()>max||value.chars().anyMatch(Character::isISOControl))throw new IllegalArgumentException();return value.trim();}
+    static JsonElement rewrite(JsonElement e,String lan,String peer){
+        if(e==null||e.isJsonNull())return JsonNull.INSTANCE;
+        if(e.isJsonArray()){JsonArray a=new JsonArray();for(JsonElement x:e.getAsJsonArray())a.add(rewrite(x,lan,peer));return a;}
+        if(e.isJsonObject()){JsonObject o=new JsonObject();for(Map.Entry<String,JsonElement>x:e.getAsJsonObject().entrySet())o.add(x.getKey(),rewrite(x.getValue(),lan,peer));return o;}
+        if(!e.getAsJsonPrimitive().isString()||lan.isEmpty())return e;String old=e.getAsString(),v=LOOP.matcher(old).replaceAll(Matcher.quoteReplacement(lan+"/"));if(!v.equals(old)&&v.startsWith(lan+"/"))grant(peer,v);return new JsonPrimitive(v);
+    }
+    static JsonArray siteList(VodConfig v){JsonArray a=new JsonArray();if(v==null||v.getSites()==null)return a;for(Site site:v.getSites()){if(!visible(site))continue;JsonObject row=new JsonObject();row.addProperty("name",site.getName());row.addProperty("key",site.getKey());row.addProperty("api","./s-"+label(site.getKey()));row.addProperty("type",4);row.addProperty("searchable",site.isSearchable()?1:0);a.add(row);}return a;}
+    static boolean visible(Site site){return site!=null&&Integer.valueOf(3).equals(site.getType())&&!site.isHide()&&site.getKey()!=null&&!site.getKey().isEmpty();}
+    static JsonElement tree(Object value){if(value instanceof Collection)return JSON.toJsonTree(new ArrayList<>((Collection<?>)value));if(value instanceof Map)return JSON.toJsonTree(new LinkedHashMap<>((Map<?,?>)value));return JSON.toJsonTree(value);}
+    static JsonArray parses(VodConfig v){JsonArray a=new JsonArray();if(v!=null&&v.getParses()!=null)for(com.fongmi.android.tv.bean.Parse p:v.getParses()){if(p==null)continue;JsonObject j=new JsonObject();j.addProperty("name",p.getName());j.addProperty("type",p.getType());j.addProperty("url",p.getUrl());if(p.getHeader()!=null)j.add("header",tree(p.getHeader()));a.add(j);}return a;}
+    static JsonArray rules(VodConfig v){JsonArray a=new JsonArray();if(v!=null&&v.getRules()!=null)for(Rule r:v.getRules()){if(r==null)continue;JsonObject j=new JsonObject();j.addProperty("name",r.getName());j.add("hosts",tree(r.getHosts()));j.add("regex",tree(r.getRegex()));j.add("exclude",tree(r.getExclude()));a.add(j);}return a;}
+    static JsonArray groups(Live live){
+        JsonArray groups=new JsonArray();
+        if(live.getGroups()!=null)for(Group group:live.getGroups()){
+            if(group==null||group.getPass()!=null&&!group.getPass().isEmpty())continue;
+            JsonArray channels=new JsonArray();
+            if(group.getChannel()!=null)for(Channel ch:group.getChannel()){
+                if(ch==null||ch.getUrls()==null||ch.getUrls().isEmpty())continue;
+                JsonObject j=new JsonObject();
+                j.addProperty("name",ch.getName());j.add("urls",tree(ch.getUrls()));
+                j.addProperty("id",ch.getTvgId());j.addProperty("epgName",ch.getTvgName());j.addProperty("logo",ch.getLogo());j.addProperty("epg",ch.getEpg());
+                j.addProperty("ua",ch.getUa());j.addProperty("origin",ch.getOrigin());j.addProperty("referer",ch.getReferer());if(ch.getHeader()!=null)j.add("header",tree(ch.getHeader()));
+                if(ch.getCatchup()!=null)j.add("catchup",tree(ch.getCatchup()));channels.add(j);
+            }
+            if(channels.size()>0){JsonObject item=new JsonObject();item.addProperty("group",group.getName());item.add("channels",channels);groups.add(item);}
+        }return groups;
+    }
+    static JsonArray lives(LiveConfig l){JsonArray a=new JsonArray();if(l!=null&&l.getLives()!=null)for(Live live:l.getLives()){if(live==null)continue;JsonObject j=new JsonObject();j.addProperty("name",live.getName());JsonArray groups=groups(live);if(groups.size()>0)j.add("groups",groups);j.addProperty("url",live.getUrl());j.addProperty("ua",live.getUa());j.addProperty("referer",live.getReferer());j.addProperty("origin",live.getOrigin());j.addProperty("epg",live.getEpg());j.addProperty("timeZone",live.getTimeZone());if(live.getHeader()!=null)j.add("header",tree(live.getHeader()));if(live.getCatchup()!=null)j.add("catchup",JSON.toJsonTree(live.getCatchup()));a.add(j);}return a;}
+    static String pendingHost(String url){try{return new URI(url).getHost();}catch(Exception e){return "";}}
+    static String checkedURL(String url){
+        if(!text(url,4096).equals(url))throw new IllegalArgumentException();
+        URI u=URI.create(url);
+        String scheme=u.getScheme();
+        if((!"https".equalsIgnoreCase(scheme)&&!"http".equalsIgnoreCase(scheme))
+                ||u.getRawUserInfo()!=null||u.getRawFragment()!=null||u.getHost()==null
+                ||u.getRawAuthority().endsWith(":")||u.getPort()==0||u.getPort()>65535)
+            throw new IllegalArgumentException();
+        return url;
+    }
+    static String subscriptionApprovalMessage(String url){
+        URI u=URI.create(checkedURL(url));
+        boolean cleartext="http".equalsIgnoreCase(u.getScheme());
+        String host=u.getHost()+(u.getPort()<0?"":":"+u.getPort());
+        // Neither the path nor the query is displayed: either can carry subscription secrets.
+        return "来源："+(cleartext?"http://":"https://")+host
+                +"\n协议："+(cleartext?"明文 HTTP（未加密，可能被窃听或篡改）":"HTTPS")
+                +"\n指纹："+LumiTrust.enc(LumiTrust.hash(url)).substring(0,12)
+                +"\n批准后此地址的安卓插件可能在本机运行。请确认来源与电视端一致。";
+    }
+    static Response change(String url,String token)throws Exception{
+        if(!LumiTrust.allowed(url,VodConfig.getUrl()))return error(Status.CONFLICT,"approval_required");
+        if(!SWITCH.tryAcquire())return error(Status.CONFLICT,"busy");
+        try{if(SourceManager.busy())return error(Status.CONFLICT,"busy");CompletableFuture<Boolean> result=new CompletableFuture<>();
+            SourceManager.activate(SourceManager.save(pendingHost(url),url),new Callback(){@Override public void success(){result.complete(true);}@Override public void error(){result.complete(false);}@Override public void error(String s){result.complete(false);}});
+            if(!result.get(60,TimeUnit.SECONDS))return error(Status.CONFLICT,"load_failed");
+            JsonObject out=new JsonObject();out.addProperty("siteCount",siteList(VodConfig.get()).size());out.addProperty("config","/lumi/"+token+"/config");return ok(out);
+        }catch(TimeoutException e){return error(Status.REQUEST_TIMEOUT,"load_timeout");}finally{SWITCH.release();}
+    }
+    @Override public Response doResponse(IHTTPSession s,String path,Map<String,String> files){
+        String peer=LumiTrust.ipv4(s.getRemoteIpAddress()),lan=lan();
+        if(!LumiBridgeService.active||peer.isEmpty()||hasOrigin(s)||lan.isEmpty()||!lan.substring(7).equalsIgnoreCase(header(s,"host")))return error(Status.FORBIDDEN,"not_available");
+        final boolean acquired;
+        try{acquired=SLOTS.tryAcquire(5,TimeUnit.SECONDS);}catch(InterruptedException e){Thread.currentThread().interrupt();return error(Status.SERVICE_UNAVAILABLE,"interrupted");}
+        if(!acquired)return error(Status.SERVICE_UNAVAILABLE,"busy");
+        try{String[] parts=path.split("/",-1);boolean get=s.getMethod()==NanoHTTPD.Method.GET,post=s.getMethod()==NanoHTTPD.Method.POST;
+            if(parts.length==3&&parts[2].equals("pair")){
+                if(get){JsonObject j=new JsonObject();j.addProperty("method","POST");return ok(j);}if(!post)return error(Status.METHOD_NOT_ALLOWED,"method");
+                JsonObject p=body(s);String name=text(field(p,"deviceName"),80),t=LumiTrust.pair(field(p,"code"),name);if(t==null)return error(Status.FORBIDDEN,"pair_failed");
+                JsonObject j=new JsonObject();j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("token",t);return ok(j);
+            }
+            if(parts.length==3&&parts[2].equals("identity")){
+                if(!post)return error(Status.METHOD_NOT_ALLOWED,"method");JsonObject p=body(s);String c=field(p,"challenge"),ep=field(p,"endpoint");
+                if(!c.matches("[0-9a-f]{32}")||!ep.equals(lan.substring(7)))return error(Status.BAD_REQUEST,"identity_invalid");
+                List<String> proofs=LumiTrust.proofs(c,ep);if(proofs==null)return error(Status.TOO_MANY_REQUESTS,"busy");JsonObject j=new JsonObject();j.add("proofs",JSON.toJsonTree(proofs));return ok(j);
+            }
+            if(parts.length!=4||!LumiTrust.auth(parts[2]))return error(Status.NOT_FOUND,"not_found");
+            String route=parts[3];VodConfig v=VodConfig.get();
+            if(route.equals("switch")){if(get){JsonObject j=new JsonObject();j.addProperty("method","POST");return ok(j);}if(!post)return error(Status.METHOD_NOT_ALLOWED,"method");return change(checkedURL(field(body(s),"url")),parts[2]);}
+            if(!get)return error(Status.METHOD_NOT_ALLOWED,"method");
+            if(route.equals("status")){JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.5.0");return ok(j);}
+            if(route.equals("config")){JsonObject j=new JsonObject();j.add("sites",siteList(v));j.add("parses",parses(v));j.add("rules",rules(v));LiveConfig l=LiveConfig.get();j.add("lives",lives(l));return reply(Status.OK,rewrite(j,lan,peer).toString());}
+            if(v!=null&&v.getSites()!=null)for(Site site:v.getSites())if(visible(site)&&route.equals("s-"+label(site.getKey())))return reply(Status.OK,rewrite(new JsonParser().parse(query(site,s.getParms())),lan,peer).toString());
+            return error(Status.NOT_FOUND,"not_found");
+        }catch(IllegalArgumentException|IllegalStateException|JsonParseException e){return error(Status.BAD_REQUEST,"invalid_request");}catch(InterruptedException e){Thread.currentThread().interrupt();return error(Status.SERVICE_UNAVAILABLE,"interrupted");}catch(Exception e){return error(Status.INTERNAL_ERROR,"unavailable");}finally{SLOTS.release();}
+    }
+    private String query(Site site, Map<String,String> p) throws Exception {
+        String key = site.getKey();
+        String page = p.containsKey("pg") ? p.get("pg") : "1";
+        if (p.containsKey("play")) {
+            Result result = SiteApi.playerContent(key, p.containsKey("flag") ? p.get("flag") : "", p.get("play"));
+            JsonObject item = new JsonObject();
+            item.addProperty("url", result.getRealUrl());
+            item.addProperty("parse", result.needParse() ? 1 : 0);
+            JsonObject headers = new JsonObject();
+            if (result.getHeader() != null) for (Map.Entry<String,String> h : result.getHeader().entrySet()) {
+                for (String keyName : new String[]{"User-Agent","Referer","Origin","Cookie"}) {
+                    String value = h.getValue();
+                    if (keyName.equalsIgnoreCase(h.getKey()) && value != null && value.length() <= 2048
+                            && !value.contains("\r") && !value.contains("\n")) headers.addProperty(keyName, value);
+                }
+            }
+            item.add("header", headers);
+            item.add("danmaku",tree(result.getDanmaku()));
+            return item.toString();
+        }
+        if (p.containsKey("ids")) return SiteApi.detailContent(key,p.get("ids")).toString();
+        if (p.containsKey("wd")) {
+            if (!site.isSearchable()) return "{\"list\":[]}";
+            return SiteApi.searchContent(site,p.get("wd"),false,page).toString();
+        }
+        if (p.containsKey("t")) {
+            HashMap<String,String> filters = new HashMap<>();
+            String ext = p.get("ext");
+            if (ext != null && !ext.trim().isEmpty()) {
+                String data = new String(Base64.decode(ext.trim(), Base64.URL_SAFE), StandardCharsets.UTF_8);
+                HashMap<String,String> parsed = JSON.fromJson(data,new TypeToken<HashMap<String,String>>(){}.getType());
+                if (parsed != null) filters = parsed;
+            }
+            return SiteApi.categoryContent(key,p.get("t"),page,true,filters).toString();
+        }
+        return SiteApi.homeContent(site).toString();
+    }
+}
+

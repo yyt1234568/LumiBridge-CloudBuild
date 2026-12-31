@@ -1,0 +1,68 @@
+"""Offline JVM contract verification; no Android process, external source or plugin is run."""
+import argparse, os, subprocess, tempfile, shutil, sys
+from pathlib import Path
+
+HERE=Path(__file__).resolve().parent
+TV="com.fongmi.android.tv."
+PROC=TV+"server.process."
+def first(paths, descr):
+    for p in paths:
+        if p and Path(p).is_file():return Path(p).resolve()
+    raise SystemExit("缺少 "+descr)
+def write(base,key,code):
+    p=base/(key.replace(".","/")+".java");p.parent.mkdir(parents=True,exist_ok=True);p.write_text("package "+key.rsplit(".",1)[0]+";\n"+code);return str(p)
+def jar_arg(a,var,defaults):return first([a,os.environ.get(var)]+list(defaults),var)
+def main():
+    ap=argparse.ArgumentParser();ap.add_argument("--gson");ap.add_argument("--nano");ap.add_argument("--android");ap.add_argument("--jdk");a=ap.parse_args()
+    home=Path.home();sdk=Path(os.getenv("ANDROID_HOME",os.getenv("ANDROID_SDK_ROOT",str(home/"Library/Android/sdk"))))
+    candidates=[a.jdk,os.getenv("JAVA_HOME"),"/Library/Java/JavaVirtualMachines/jdk-17.jdk/Contents/Home"]
+    if shutil.which("javac"):candidates.append(str(Path(shutil.which("javac")).resolve().parent.parent))
+    jdk=None
+    for c in candidates:
+        if c and (Path(c)/"bin/javac").exists() and "17." in subprocess.run([str(Path(c)/"bin/javac"),"-version"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True).stdout:
+            jdk=Path(c);break
+    if jdk is None:raise SystemExit("缺少 JDK17（--jdk）")
+    android=jar_arg(a.android,"ANDROID_JAR",[sdk/"platforms/android-30/android.jar",home/"Android/Sdk/platforms/android-30/android.jar"])
+    gson=jar_arg(a.gson,"GSON_JAR",list((sdk/"tools/lib").glob("gson*.jar"))+list((home/".gradle/caches/modules-2/files-2.1/com.google.code.gson/gson").glob("*/*/*.jar"))+list((home/".m2/repository/com/google/code/gson/gson").glob("*/*.jar")))
+    npaths=[a.nano,os.environ.get("NANOHTTPD_JAR")]+list((home/".gradle/caches/modules-2/files-2.1/org.nanohttpd/nanohttpd").glob("*/*/*.jar"))+list((home/".m2/repository/org/nanohttpd/nanohttpd").glob("*/*.jar"))
+    # Existing offline fixture jar on the development Mac; only accept its known digest.
+    import hashlib
+    for candidate in Path("/tmp").glob("lumiprobe-*/nano.jar"):
+        if candidate.is_file() and hashlib.sha256(candidate.read_bytes()).hexdigest()=="de864c47818157141a24c9acb36df0c47d7bf15b7ff48c90610f3eb4e5df0e58":npaths.append(candidate)
+    nano=first(npaths,"NanoHTTPD 2.3.1 (NANOHTTPD_JAR or --nano)")
+    with tempfile.TemporaryDirectory(prefix="lumibridge-verify-") as work:
+        w=Path(work);out=w/"classes";shim=w/"shim";out.mkdir();shim.mkdir();src=w/"src";fake=w/"fake"
+        stubs={}
+        stubs[TV+"App"]='''import android.content.SharedPreferences; public class App { static App instance=new App();public static App get(){return instance;}public SharedPreferences getSharedPreferences(String name,int mode){return Memory.prefs();}}'''
+        stubs[TV+"Memory"]='''import android.content.SharedPreferences;import java.lang.reflect.*;import java.util.*;
+public class Memory{static final Map<String,Object> map=new HashMap<>();static SharedPreferences prefs(){
+return (SharedPreferences)Proxy.newProxyInstance(Memory.class.getClassLoader(),new Class[]{SharedPreferences.class},(p,m,a)->{switch(m.getName()){
+case "getAll":return new HashMap<>(map);case "contains":return map.containsKey(a[0]);case "getString":case "getBoolean":return map.getOrDefault(a[0],a[1]);case "edit":Map<String,Object> set=new HashMap<>();return Proxy.newProxyInstance(Memory.class.getClassLoader(),new Class[]{SharedPreferences.Editor.class},(e,f,x)->{switch(f.getName()){case "putString":case "putBoolean":set.put((String)x[0],x[1]);return e;case "remove":set.put((String)x[0],null);return e;case "apply":case "commit":for(Map.Entry<String,Object> v:set.entrySet())if(v.getValue()==null)map.remove(v.getKey());else map.put(v.getKey(),v.getValue());return f.getName().equals("commit")?Boolean.TRUE:null;}throw new AssertionError(f);});}throw new AssertionError(m);});}}'''
+        stubs[TV+"impl.Callback"]='public class Callback{public void success(){}public void error(){}public void error(String msg){}}'
+        stubs[TV+"bean.Site"]='public class Site{public String getName(){return "fixture";}public String getKey(){return "fixture";}public boolean isSearchable(){return true;}public Integer getType(){return 3;}public boolean isHide(){return false;}}'
+        stubs[TV+"bean.Result"]='''import java.util.*;public class Result{String json;public Result(String data){json=data;}public String getRealUrl(){return "http://127.0.0.1:9978/proxy?file=safe";}public boolean needParse(){return false;}public Map<String,String> getHeader(){return Collections.singletonMap("User-Agent","Fixture");}public List<Danmaku> getDanmaku(){return Collections.emptyList();}public String toString(){return json;}}'''
+        for cname in ["Config","Catchup","Danmaku"]:stubs[TV+"bean."+cname]="public class "+cname+"{}"
+        stubs[TV+"bean.Rule"]='import java.util.*;public class Rule{public String getName(){return "ad";}'+''.join('public List<String> get'+x+'(){return Collections.emptyList();}' for x in ['Hosts','Regex','Exclude','Script'])+'}'
+        stubs[TV+"bean.Parse"]='import java.util.*;public class Parse{public String getName(){return "fixture";}public String getUrl(){return "";}public Integer getType(){return 1;}public Map<String,String> getHeader(){return null;}}'
+        stubs[TV+"bean.Live"]='import java.util.*; public class Live{'+''.join('public String get'+x+'(){return "";} ' for x in ['Name','Url','Ua','Referer','Origin','Epg','TimeZone'])+'public Map<String,String> getHeader(){return null;} public Catchup getCatchup(){return null;} public List<Group> getGroups(){return Arrays.asList(new Group(false),new Group(true));}}'
+        stubs[TV+"bean.Group"]='import java.util.*; public class Group{boolean locked;public Group(boolean b){locked=b;}public List<Channel> getChannel(){return Collections.singletonList(new Channel());}public String getName(){return "local";}public String getPass(){return locked?"protected":"";} }'
+        stubs[TV+"bean.Channel"]='import java.util.*;public class Channel{'+''.join('public String get'+x+'(){return "fixture";}' for x in ['Name','TvgId','TvgName','Logo','Epg','Ua','Origin','Referer'])+'public Map<String,String> getHeader(){return null;}public Catchup getCatchup(){return null;}public List<String> getUrls(){return Collections.singletonList("https://media.example/own.m3u8");}}'
+        stubs[TV+"api.config.VodConfig"]='''import java.util.*;import com.fongmi.android.tv.bean.*;public class VodConfig{static VodConfig v=new VodConfig();public static VodConfig get(){return v;}public static String url="https://fixtures.example/one";public static String getUrl(){return url;}public List<Site> getSites(){return Arrays.asList(null,new Site());}public List<Parse> getParses(){return Collections.emptyList();}public List<Rule> getRules(){return Collections.emptyList();}}'''
+        stubs[TV+"api.config.LiveConfig"]='''import java.util.*;import com.fongmi.android.tv.bean.Live; public class LiveConfig{public static LiveConfig get(){return new LiveConfig();} public List<Live> getLives(){return Collections.singletonList(new Live());}}'''
+        stubs[TV+"source.SourceManager"]='''import com.fongmi.android.tv.bean.Config;import com.fongmi.android.tv.impl.Callback;public class SourceManager {public static int changes=0;public static String lastSavedURL;public static boolean busy(){return false;}public static Config save(String name,String url){lastSavedURL=url;return new Config();}public static void activate(Config conf,Callback c){changes++;c.success();}}'''
+        stubs[TV+"server.Server"]='''public class Server {public static Server get(){return new Server();}public String getLanAddress(){return "http://192.168.1.4:9978";}public boolean ensureRunning(){return false;}}'''
+        stubs[TV+"server.impl.Process"]='''import java.util.Map;import fi.iki.elonen.NanoHTTPD.*;public interface Process{boolean isRequest(IHTTPSession s,String uri);Response doResponse(IHTTPSession s,String uri,Map<String,String> files);}'''
+        stubs[TV+"api.SiteApi"]='''import java.util.*;import com.fongmi.android.tv.bean.*;public class SiteApi{ public static Result playerContent(String k,String f,String p){return new Result("{}");}
+public static Result homeContent(Site s){return new Result("{}");} public static Result categoryContent(String k,String t,String p,boolean f,HashMap<String,String> x){if(x==null)throw new AssertionError();return new Result("{\\"filters\\":"+x.size()+"}");}
+public static Result detailContent(String k,String id){return new Result("{}");} public static Result searchContent(Site s,String term,boolean quick,String page){return new Result("{}");}}'''
+        classpath=os.pathsep.join(map(str,[android,gson,nano]));javac=str(jdk/"bin/javac")
+        sources=[write(src,k,v) for k,v in stubs.items()]+[str(p) for p in sorted(HERE.glob("Lumi*.java"))]
+        subprocess.run([javac,"--release","8","-encoding","UTF-8","-cp",classpath,"-d",str(out)]+sources,check=True)
+        print("PASS: all five production Lumi*.java compiled with JDK 17 + real API 30 android.jar + Gson + NanoHTTPD.",flush=True)
+        fakes={"android.util.Base64":'''public class Base64{public static final int URL_SAFE=8,NO_WRAP=2,NO_PADDING=1;public static byte[] decode(String s,int f){return java.util.Base64.getUrlDecoder().decode(s);}public static String encodeToString(byte[] d,int f){return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(d);}}''',
+               "android.os.Build":'public class Build {public static String MODEL="TV fixture";}',"android.os.SystemClock":'public class SystemClock {public static long offset=0;public static long elapsedRealtime(){return offset+java.lang.System.nanoTime()/1000000L;}}'}
+        fsrc=[write(fake,k,v) for k,v in fakes.items()];cptest=os.pathsep.join(map(str,[out,gson,nano,android]))
+        subprocess.run([javac,"--release","8","-encoding","UTF-8","-d",str(shim),"-cp",cptest]+fsrc+[str(HERE/"BridgeContract.java")],check=True)
+        subprocess.run([str(jdk/"bin/java"),"-cp",str(shim)+os.pathsep+cptest,PROC+"BridgeContract"],check=True)
+if __name__=="__main__":main()
+
