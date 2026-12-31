@@ -167,6 +167,95 @@ public final class BridgeContract{
         expect(LumiTrace.journal(other).size()==0,"revoked journal discarded");
         params.clear();
     }
+    private static IOException cdnTls(String host,int port)throws Exception{
+        javax.net.ssl.SSLHandshakeException error=new javax.net.ssl.SSLHandshakeException("fixture only");
+        java.lang.reflect.Method hop=com.github.catvod.net.LumiTransportEvidence.class.getDeclaredMethod("hop",IOException.class,String.class,int.class,java.net.Proxy.class);
+        hop.setAccessible(true);hop.invoke(null,error,host,port,java.net.Proxy.NO_PROXY);return error;
+    }
+    private static String hash(String algorithm,byte[] data)throws Exception{return LumiSignatures.hex(java.security.MessageDigest.getInstance(algorithm).digest(data));}
+    private static String blobSHA(byte[] data)throws Exception{
+        java.security.MessageDigest sha=java.security.MessageDigest.getInstance("SHA-1");sha.update(("blob "+data.length+"\0").getBytes(StandardCharsets.US_ASCII));return LumiSignatures.hex(sha.digest(data));
+    }
+    private static JsonObject metadata(String path,byte[] data)throws Exception{
+        JsonObject j=new JsonObject();j.addProperty("type","file");j.addProperty("path",path);j.addProperty("size",data.length);
+        j.addProperty("sha",blobSHA(data));j.addProperty("encoding","base64");j.addProperty("content",java.util.Base64.getEncoder().encodeToString(data));
+        j.addProperty("download_url","https://must-not-follow.invalid/private?token=fixture");return j;
+    }
+    private static LumiGiteeFallback.Reply api(JsonObject j){return new LumiGiteeFallback.Reply(200,j.toString().getBytes(StandardCharsets.UTF_8));}
+    private void officialGitee()throws Exception{
+        String source="https://subscription.invalid/config",raw="https://gitee.com/fixture/project/raw/main/dir/%E6%B5%8B%E8%AF%95.jar",path="dir/测试.jar";
+        byte[] data;
+        // Synthetic ZIP marker; not executable, never used by a real plugin loader.
+        ByteArrayOutputStream buffer=new ByteArrayOutputStream();try(java.util.zip.ZipOutputStream zip=new java.util.zip.ZipOutputStream(buffer)){
+            zip.putNextEntry(new java.util.zip.ZipEntry("classes.dex"));zip.write("synthetic fixture marker".getBytes(StandardCharsets.UTF_8));zip.closeEntry();
+        }data=buffer.toByteArray();
+        String expected=hash("MD5",data),sha=blobSHA(data);
+        LumiDiagnostics.began(VodConfig.get(),raw+";md5;"+expected);
+        expect(VodConfig.getUrl().equals(LumiDiagnostics.giteePublisher(raw,expected)),"only active selected subscription primary declaration bound");
+        expect(LumiDiagnostics.giteePublisher(raw+"x",expected)==null&&LumiDiagnostics.giteePublisher(raw,"00000000000000000000000000000000")==null,"other site or changed expected digest not bound");
+        String priorSource=VodConfig.url;VodConfig.url="https://another.invalid/config";
+        expect(LumiDiagnostics.giteePublisher(raw,expected)==null,"stale subscription metadata cannot authorize fallback");VodConfig.url=priorSource;
+        IOException tls=cdnTls("raw.giteeusercontent.com",443);
+        java.nio.file.Path target=java.nio.file.Files.createTempFile("fixture-gitee-",".tmp");
+        File file=target.toFile();
+        final int[] hits={0};
+        LumiGiteeFallback.Transport direct=(uri,limit,time)->{
+            hits[0]++;expect(uri.toASCIIString().equals("https://gitee.com/api/v5/repos/fixture/project/contents/dir/%E6%B5%8B%E8%AF%95.jar?ref=main"),"only exact official contents request");
+            expect(limit>0&&limit<12*1024*1024&&time>0&&time<=15000,"bounded API body and timeout budget");
+            try{return api(metadata(path,data));}catch(Exception e){throw new IOException(e);}
+        };
+        try{
+            expect(LumiGiteeFallback.recover(source,raw,expected,expected,tls,file,direct)==LumiGiteeFallback.Result.OK
+                &&Arrays.equals(java.nio.file.Files.readAllBytes(target),data)&&hits[0]==1,"same public file recovered with declared checksum");
+            int first=hits[0];
+            for(String invalid:new String[]{"http://gitee.com/fixture/project/raw/main/dir/x.jar","https://other.invalid/fixture/project/raw/main/dir/x.jar","https://gitee.com.evil.invalid/fixture/project/raw/main/dir/x.jar","https://user:secret@gitee.com/fixture/project/raw/main/dir/x.jar","https://gitee.com:444/fixture/project/raw/main/dir/x.jar","https://gitee.com/fixture/project/raw/main/dir/x.jar?token=fixture","https://gitee.com/fixture/project/raw/main/dir/x.jar#frag","https://gitee.com/fixture/project/raw/main%2Fbranch/x.jar","https://gitee.com/fixture/project/raw/main/../x.jar","https://gitee.com/fixture/project/raw/main/%2e%2e/x.jar","https://gitee.com/fixture/project/raw/main/dir%2Fhidden/x.jar","https://gitee.com/fixture/project/raw/main/%255c/x.jar","https://gitee.com/fixture/project/raw/main//x.jar","https://gitee.com/fixture/project/blob/main/x.jar"}){
+                expect(LumiGiteeFallback.recover(source,invalid,expected,expected,tls,file,direct)==LumiGiteeFallback.Result.NOT_APPLICABLE,"invalid/mis-scoped raw path rejected before API");
+            }
+            expect(LumiGiteeFallback.recover(source,raw,expected,expected,cdnTls("other.invalid",443),file,direct)==LumiGiteeFallback.Result.NOT_APPLICABLE,"wrong TLS hop no fallback");
+            expect(LumiGiteeFallback.recover(source,raw,expected,expected,cdnTls("raw.giteeusercontent.com",8443),file,direct)==LumiGiteeFallback.Result.NOT_APPLICABLE,"unexpected port no fallback");
+            expect(LumiGiteeFallback.recover(source,raw,expected,expected,new IOException("HTTP 403"),file,direct)==LumiGiteeFallback.Result.NOT_APPLICABLE,"HTTP access denial no fallback");
+            expect(LumiGiteeFallback.recover(source,raw,"","",tls,file,direct)==LumiGiteeFallback.Result.NO_CHECKSUM,"no expected artifact digest no fallback");
+            expect(LumiGiteeFallback.recover("http://subscription.invalid/config",raw,expected,expected,tls,file,direct)==LumiGiteeFallback.Result.NO_CHECKSUM,"cleartext publisher metadata insufficient");
+            expect(LumiGiteeFallback.recover(source,raw,"http://checksum.invalid/fixture",expected,tls,file,direct)==LumiGiteeFallback.Result.NO_CHECKSUM,"cleartext checksum not accepted");
+            expect(LumiGiteeFallback.recover(source,raw,"00000000000000000000000000000000",expected,tls,file,direct)==LumiGiteeFallback.Result.NO_CHECKSUM,"literal mismatch does not qualify");
+            expect(hits[0]==first,"rejected plans never contact API");
+            // Contents can omit content for larger objects; use exactly the official Blob SHA from same file.
+            final List<String> calls=new ArrayList<>();
+            LumiGiteeFallback.Transport split=(uri,limit,time)->{
+                calls.add(uri.toASCIIString());
+                try{JsonObject m=metadata(path,data);
+                    if(calls.size()==1){m.remove("content");return api(m);}
+                    m.remove("path");m.remove("type");return api(m);
+                }catch(Exception e){throw new IOException(e);}
+            };
+            expect(LumiGiteeFallback.recover(source,raw,"https://checksum.invalid/verified",expected,tls,file,split)==LumiGiteeFallback.Result.OK&&calls.size()==2
+                   &&calls.get(1).equals("https://gitee.com/api/v5/repos/fixture/project/git/blobs/"+sha),"official blob fallback anchored to same contents metadata");
+            byte[] original="staged partial original".getBytes(StandardCharsets.UTF_8);java.nio.file.Files.write(target,original);
+            JsonObject wrong=metadata(path,data);wrong.addProperty("path","another.jar");
+            expect(LumiGiteeFallback.recover(source,raw,expected,expected,tls,file,(u,l,t)->api(wrong))==LumiGiteeFallback.Result.MISMATCH,"path mismatch fail closed");
+            for(int status:new int[]{401,403,404,429,302,307,500}){
+                LumiGiteeFallback.Result want=status==401||status==403||status==404||status==429?LumiGiteeFallback.Result.DENIED:LumiGiteeFallback.Result.HTTP;
+                expect(LumiGiteeFallback.recover(source,raw,expected,expected,tls,file,(u,l,t)->new LumiGiteeFallback.Reply(status,new byte[0]))==want,"no access bypass or redirect follow");
+            }
+            JsonObject tamper=metadata(path,data);byte[] changed=data.clone();changed[0]^=1;tamper.addProperty("content",java.util.Base64.getEncoder().encodeToString(changed));tamper.addProperty("sha",blobSHA(changed));
+            expect(LumiGiteeFallback.recover(source,raw,expected,expected,tls,file,(u,l,t)->api(tamper))==LumiGiteeFallback.Result.MISMATCH,"matching alternate blob hash alone cannot override publisher MD5");
+            JsonObject invalidBlob=metadata(path,data);invalidBlob.addProperty("sha",blobSHA(changed));
+            expect(LumiGiteeFallback.recover(source,raw,expected,expected,tls,file,(u,l,t)->api(invalidBlob))==LumiGiteeFallback.Result.MISMATCH,"expected MD5 alone cannot override official blob hash");
+            JsonObject tooLarge=metadata(path,data);tooLarge.addProperty("size",LumiGiteeFallback.MAX_FILE+1);
+            expect(LumiGiteeFallback.recover(source,raw,expected,expected,tls,file,(u,l,t)->api(tooLarge))==LumiGiteeFallback.Result.TOO_LARGE,"file size upper bound");
+            JsonObject notFile=metadata(path,data);notFile.addProperty("type","symlink");
+            expect(LumiGiteeFallback.recover(source,raw,expected,expected,tls,file,(u,l,t)->api(notFile))==LumiGiteeFallback.Result.MISMATCH,"symlink/directory rejected");
+            String duplicate="{\"size\":1,"+metadata(path,data).toString().substring(1);
+            expect(LumiGiteeFallback.recover(source,raw,expected,expected,tls,file,(u,l,t)->new LumiGiteeFallback.Reply(200,duplicate.getBytes(StandardCharsets.UTF_8)))==LumiGiteeFallback.Result.MALFORMED,"duplicate core metadata rejected");
+            expect(LumiGiteeFallback.recover(source,raw,expected,expected,tls,file,(u,l,t)->{throw new LumiGiteeFallback.BoundExceeded();})==LumiGiteeFallback.Result.TOO_LARGE,"decoded HTTP response bound");
+            expect(LumiGiteeFallback.recover(source,raw,expected,expected,tls,file,(u,l,t)->{throw new javax.net.ssl.SSLHandshakeException("fixture");})==LumiGiteeFallback.Result.TLS,"official API certificate failure not bypassed");
+            expect(LumiGiteeFallback.recover(source,raw,expected,expected,tls,file,(u,l,t)->{throw new java.net.SocketTimeoutException("fixture");})==LumiGiteeFallback.Result.TIMEOUT,"official API timeout fails closed");
+            expect(Arrays.equals(original,java.nio.file.Files.readAllBytes(target)),"every rejected fallback leaves original staged file untouched");
+            LumiGiteeFallback.attach(tls,LumiGiteeFallback.Result.DENIED);
+            JsonObject diagnostic=new JsonObject();LumiDiagnostics.failure(tls).addTo(diagnostic);
+            expect(diagnostic.get("artifactFallback").getAsString().equals("gitee_api_denied"),"safe fallback outcome is visible on root TLS diagnosis");
+        }finally{java.nio.file.Files.deleteIfExists(target);}
+    }
     void run()throws Exception{
         LumiBridgeService.active=true;
         VodConfig.empty=true;LumiSources.restoreIfEmpty();LumiSources.restoreIfEmpty();expect(VodConfig.restores==1,"restore saved once when empty");
@@ -291,6 +380,7 @@ public final class BridgeContract{
         peer="192.168.1.9";headers.put("Origin","null");request(Method.POST,path+"switch",httpBody);expect(status==403,"origin switch refused");headers.clear();
         host="not-local";request(Method.POST,path+"switch",httpBody);expect(status==403,"foreign Host switch refused");host="192.168.1.4:9978";
         LumiSources.SWITCH.acquire();try{request(Method.POST,path+"switch",httpBody);expect(status==409,"switch mutex");}finally{LumiSources.SWITCH.release();}
+        officialGitee();
         transportEvidence();
         diagnosticJournal(t,site);
         signedGrant(t);

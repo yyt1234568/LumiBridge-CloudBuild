@@ -9,8 +9,8 @@ import java.util.*;
 /** Bounded, in-memory, schema-only journal. No URI, credentials, arbitrary message or body is stored. */
 public final class LumiTrace {
     private LumiTrace(){}
-    private static final Set<String> STAGES=new HashSet<>(Arrays.asList("switch","switch_challenge","config","copy","fetch","catalog","lists","jar","sites","rest","jar_checksum","jar_download","jar_init","jar_cache","plugin","home","category","search","detail","play","unknown"));
-    private static final Set<String> RESULTS=new HashSet<>(Arrays.asList("ok","failed","unknown","busy","timeout","load_timeout","load_failed","interrupted","invalid_request","invalid_filters","not_available","not_found","method","unavailable","source_trust_required","subscription_grant_required","switch_signature_invalid","jar_download","jar_checksum","jar_invalid","jar_entry_init","plugin_native","plugin_class","plugin_tls","plugin_dns","plugin_timeout","plugin_init","plugin_failed","jar_unverified","cache_matching_md5","cache_preferred_verified","cache_fallback_verified","artifact_validated","ready","deferred","unverified","not_required"));
+    private static final Set<String> STAGES=new HashSet<>(Arrays.asList("switch","switch_challenge","config","copy","fetch","catalog","lists","jar","sites","rest","jar_checksum","jar_download","jar_fallback","jar_init","jar_cache","plugin","home","category","search","detail","play","unknown"));
+    private static final Set<String> RESULTS=new HashSet<>(Arrays.asList("ok","failed","unknown","busy","timeout","load_timeout","load_failed","interrupted","invalid_request","invalid_filters","not_available","not_found","method","unavailable","source_trust_required","subscription_grant_required","switch_signature_invalid","jar_download","jar_checksum","jar_invalid","jar_entry_init","plugin_native","plugin_class","plugin_tls","plugin_dns","plugin_timeout","plugin_init","plugin_failed","jar_unverified","gitee_api_ok","gitee_api_not_applicable","gitee_api_no_checksum","gitee_api_denied","gitee_api_http","gitee_api_tls","gitee_api_timeout","gitee_api_malformed","gitee_api_too_large","gitee_api_mismatch","gitee_api_io","gitee_api_archive_invalid","cache_matching_md5","cache_preferred_verified","cache_fallback_verified","artifact_validated","ready","deferred","unverified","not_required"));
     private static final int ROWS=64, BYTES=24576;
     static final class Box {boolean active=true;final ArrayDeque<JsonObject> events=new ArrayDeque<>();}
     public static final class Context{
@@ -33,7 +33,7 @@ public final class LumiTrace {
         if(failure!=null){
             j.add("causes",LumiDiagnostics.causes(failure));
             LumiDiagnostics.Problem problem=LumiDiagnostics.failure(failure,Arrays.asList("home","category","search","detail","play").contains(stage)?"plugin":stage);
-            if(problem.tls!=null)j.add("tlsDiagnostic",problem.tls);
+            if(problem.tls!=null)j.add("tlsDiagnostic",problem.tls);if(problem.fallback!=null)j.addProperty("artifactFallback",problem.fallback.code);
         }
         return j;
     }
@@ -92,6 +92,7 @@ public final class LumiTrace {
     }
     public static Span span(String stage){return new Span(stage);}
     public static void markFailure(String stage,Throwable t){Context c=capture();if(c!=null)emit(c,event(c,stage,"failure",LumiDiagnostics.failure(t).code,SystemClock.elapsedRealtime(),null,t));}
+    public static void fallback(String code,long started){Context c=capture();if(c!=null)emit(c,event(c,"jar_fallback","end",code,started,null,null));}
     public static void cache(String state,boolean digestMatch){
         Context c=capture();if(c==null)return;JsonObject j=event(c,"jar_cache","end",state,SystemClock.elapsedRealtime(),null,null);
         if(digestMatch)j.addProperty("digestMatch",true);emit(c,j);

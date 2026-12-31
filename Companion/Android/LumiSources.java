@@ -244,12 +244,13 @@ public final class LumiSources implements Process {
             }
             if(!get)return error(Status.METHOD_NOT_ALLOWED,"method");
             if(route.equals("status")){
-                JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.5.2");j.addProperty("build",17);j.addProperty("subscriptionGrant",cap);
+                JsonObject j=new JsonObject();j.addProperty("online",true);j.addProperty("deviceName",LumiBridgeService.deviceName());j.addProperty("serviceName",LumiBridgeService.serviceName());j.addProperty("siteCount",siteList(v).size());j.addProperty("version","0.5.2");j.addProperty("build",19);j.addProperty("subscriptionGrant",cap);
                 SiteDiagnostic site=latestSite;
                 j.addProperty("lastSiteFailure","pending".equals(cap)||site==null||site.config!=v||!site.owner.equals(LumiTrust.enc(LumiTrust.hash(token)))?"":site.problem.detail);
                 if(!"pending".equals(cap)){
                     LumiDiagnostics.describe(j,v,LumiTrace.owns(v,token));
                     if(!j.has("tlsDiagnostic")&&site!=null&&site.config==v&&site.owner.equals(LumiTrust.enc(LumiTrust.hash(token)))&&site.problem.tls!=null)j.add("tlsDiagnostic",site.problem.tls);
+                    if(!j.has("artifactFallback")&&site!=null&&site.config==v&&site.owner.equals(LumiTrust.enc(LumiTrust.hash(token)))&&site.problem.fallback!=null)j.addProperty("artifactFallback",site.problem.fallback.code);
                     j.add("diagnosticJournal",LumiTrace.journal(token));j.add("diagnosticContext",LumiDiagnostics.deviceContext());
                 }
                 return ok(j);

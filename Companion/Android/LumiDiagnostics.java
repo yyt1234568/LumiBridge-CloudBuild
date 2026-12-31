@@ -49,9 +49,10 @@ public final class LumiDiagnostics {
     static final class Problem {
         final String code, detail;
         final JsonObject tls;
+        LumiGiteeFallback.Result fallback;
         Problem(String code,String detail){this(code,detail,null);}
         Problem(String code,String detail,JsonObject tls){this.code=code;this.detail=detail;this.tls=tls;}
-        void addTo(JsonObject json){json.addProperty("detail",detail);if(tls!=null)json.add("tlsDiagnostic",tls);}
+        void addTo(JsonObject json){json.addProperty("detail",detail);if(tls!=null)json.add("tlsDiagnostic",tls);if(fallback!=null)json.addProperty("artifactFallback",fallback.code);}
 
     }
     static JsonArray causes(Throwable failure){
@@ -72,7 +73,7 @@ public final class LumiDiagnostics {
     static JsonObject deviceContext(){
         JsonObject j=new JsonObject();long now=System.currentTimeMillis()/1000L;if(date(now))j.addProperty("deviceTime",now);
         int api=Build.VERSION.SDK_INT;if(api>=1&&api<=100)j.addProperty("api",api);
-        j.addProperty("build",17);return j;
+        j.addProperty("build",19);return j;
     }
     static Integer httpStatus(Throwable t){
         Set<Throwable> seen=Collections.newSetFromMap(new IdentityHashMap<Throwable,Boolean>());
@@ -181,15 +182,27 @@ public final class LumiDiagnostics {
             String why="unknown".equals(tls.kind)&&" (HTTP 407)".equals(status)?"proxy":tls.kind;
             String sourceStage="jar_checksum".equals(stage)?"jar_checksum":"jar_download".equals(generic)?"jar_download":defaultStage;
             if(!Arrays.asList("jar_checksum","jar_download","plugin","unknown").contains(sourceStage))sourceStage="unknown";
-            return new Problem("plugin_tls","plugin_tls: "+tls.cause+" (TLS "+why+")",tlsMetadata(failure,certPath,sourceStage,why));
+            Problem answer=new Problem("plugin_tls","plugin_tls: "+tls.cause+" (TLS "+why+")",tlsMetadata(failure,certPath,sourceStage,why));answer.fallback=LumiGiteeFallback.outcome(failure);return answer;
         }
         String code=stage!=null?stage:entry?"jar_entry_init":abi?"plugin_native":specific!=null?specific:generic!=null?generic:"plugin_failed";
         return new Problem(code,code+": "+root+status);
     }
     // Weak keys distinguish failed/switched configurations without exporting or persisting private addresses.
     private static final Map<VodConfig,Probe> probes=new WeakHashMap<>();
-    private static final class Probe {final String jar; Problem failure; Probe(String jar){this.jar=jar;}}
-    public static synchronized void began(VodConfig config,String jar){probes.put(config,new Probe(jar));}
+    private static final class Probe {
+        final String jar,sourceDigest;Problem failure;
+        Probe(VodConfig config,String jar){this.jar=jar;String source=VodConfig.get()==config?VodConfig.getUrl():null;
+            this.sourceDigest=source==null?"":LumiSignatures.hex(LumiTrust.hash(source));}
+    }
+    /** The fallback may use only the active configuration's exact primary spider declaration. */
+    public static synchronized String giteePublisher(String address,String declared){
+        VodConfig active=VodConfig.get();Probe p=probes.get(active);String source=VodConfig.getUrl();
+        if(p==null||p.jar==null||source==null||!p.sourceDigest.equals(LumiSignatures.hex(LumiTrust.hash(source))))return null;
+        String[] parts=p.jar.split(";md5;",-1);
+        if(parts.length!=2||!parts[0].equals(address)||!parts[1].trim().equals(declared))return null;
+        return source;
+    }
+    public static synchronized void began(VodConfig config,String jar){probes.put(config,new Probe(config,jar));}
     public static synchronized void failed(VodConfig config,String jar,Throwable error){
         Probe p=probes.get(config);if(p!=null&&Objects.equals(jar,p.jar)){p.failure=failure(error,"unknown");LumiTrace.markFailure("jar",error);}
     }
@@ -219,6 +232,6 @@ public final class LumiDiagnostics {
         }
         boolean ready="ready".equals(state)||"not_required".equals(state);
         out.addProperty("jarReady",ready);out.addProperty("jarState",state);
-        if(!ready){out.addProperty("jarError",err==null?"jar_unverified":err.code);if(err!=null){out.addProperty("detail",err.detail);if(includeTLS&&err.tls!=null)out.add("tlsDiagnostic",err.tls);}}
+        if(!ready){out.addProperty("jarError",err==null?"jar_unverified":err.code);if(err!=null){out.addProperty("detail",err.detail);if(includeTLS&&err.tls!=null)out.add("tlsDiagnostic",err.tls);if(err.fallback!=null)out.addProperty("artifactFallback",err.fallback.code);}}
     }
 }

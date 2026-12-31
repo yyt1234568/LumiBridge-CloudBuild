@@ -1,4 +1,4 @@
-# LumiBridge 0.5.2（Build 17）：安卓电视解析节点
+# LumiBridge 0.5.2（Build 19）：安卓电视解析节点
 
 本目录是 [LuckyWDGS/YingShiCang](https://github.com/LuckyWDGS/YingShiCang) 的 **独立 TV 安装包源码补丁**，不是原版 APK 自带的服务。包名 `com.lumi.bridge.tv`，Java 命名空间保持上游兼容。不会覆盖原影视仓，不需要 Google 服务、root 或实体 Apple TV。针对可安装兼容 Android APK 的 ARM 电视或电视盒子；电视品牌名称本身不代表其系统开放 APK 或一定允许后台运行。
 
@@ -24,7 +24,7 @@ cd /path/to/YingShiCang
 ./gradlew :app:assembleLeanbackDebug --console=plain
 ```
 
-`verify_android.py` 使用真实 JDK17、Android API30 android.jar、NanoHTTPD 2.3.1 和 Gson 编译全部九个产品 Java 文件（含 catvod transport helper）。其上游接口桩与真实 API 签名对齐，JVM 测试使用内存首选项、时钟/设备替身和离线数据；**不代表 APK 构建或真机测试**。依赖位置可用 `--jdk --android --nano --gson` 指定，或设 JAVA_HOME / ANDROID_JAR / NANOHTTPD_JAR / GSON_JAR；脚本不自动下载。APK 通常位于 `app/build/outputs/apk/leanback/debug/`。独立包、独立应用数据；正式分发仍需自有签名并按上游许可证提供源码。
+`verify_android.py` 使用真实 JDK17、Android API30 android.jar、NanoHTTPD 2.3.1 和 Gson 编译全部十一个产品 Java 文件（含 catvod transport helper；离线 JVM 以专用桩检查 OkHttp 接口，实际 APK 使用上游真实 OkHttp）。其上游接口桩与真实 API 签名对齐，JVM 测试使用内存首选项、时钟/设备替身和离线数据；**不代表 APK 构建或真机测试**。依赖位置可用 `--jdk --android --nano --gson` 指定，或设 JAVA_HOME / ANDROID_JAR / NANOHTTPD_JAR / GSON_JAR；脚本不自动下载。APK 通常位于 `app/build/outputs/apk/leanback/debug/`。独立包、独立应用数据；正式分发仍需自有签名并按上游许可证提供源码。
 
 完整 APK 的要求以 [对应上游构建说明](https://github.com/LuckyWDGS/YingShiCang/blob/d46ad2509ac3e95d7458462de792a5d90bee2e02/docs/build.md) 为准：JDK21、Python3.10、platform android-37、build-tools 36、Gradle 9.9.3 / AGP 9.5.3、定制 Media3 1.11.1-ysc 本地 Maven 包及双 ARM 原生库、相应 NDK/CMake 和 Chaquopy。验证机已找到 JDK17、SDK30 和 Build Tools 30.0.1，未找到满足这次上游构建所需的完整上述组合，未生成 APK。未实测具体电视 OEM 的配对、mDNS、升级、自启、休眠保活或第三方插件兼容性。
 
@@ -71,3 +71,14 @@ JSON 中包含回环 URL 的字段统一把本机 `127.0.0.1` / `localhost` 的�
 - 上游 VodConfig 实际加载线程、配置阶段、JAR 校验/下载/入口初始化与可信缓存选择均接入同一切源关联标识。待加载插件的首页/分类/搜索/详情/播放请求有各自关联标识。未进入桥接处理的外部请求不会污染已配对设备日志，插件自行启动的异步任务若无法安全关联则不擅自归属某设备。
 - TLS tlsDiagnostic 指明 stage（jar_checksum、jar_download、plugin、unknown），hostDigest 是实际失败 HTTPS 重定向节点的规范主机 SHA256，而非订阅域名；保留数值端口及连接尝试实际 proxy 类型（direct/http/socks/unknown），不回传代理地址。reason 为标准 CertPathValidatorException BasicReason/PKIXReason 名称或 UNKNOWN；当路径可获得时给出 certIndex、chainLength 与最多 8 个证书的 SHA256、有效期（秒）。路径缺失就不杜撰证书数据；链长度少不代表一定缺少中间证书。
 - NO_TRUST_ANCHOR: 核对电视系统日期、系统 CA 更新、代理或 VPN 是否拦截 TLS；如服务端链不完整请服务商补齐由系统信任的完整链。EXPIRED/NOT_YET_VALID: 核对时钟并要求服务端更新过期证书。其余 reason 或 UNKNOWN 则依证据处理，不关闭证书验证，不能盲目添加根证书。实际失败连接由已有严格 TLS 验证流程提供诊断，不发起信任所有证书的第二次探测。
+
+
+### Build 19：仅对 Gitee 官方公开原始文件的备用传输
+
+实际报告已证实某订阅的 JAR 下载链由 gitee.com 302 跳转到 raw.giteeusercontent.com；该 HTTPS 节点的证书验证失败。因此不再只重复下载，而增加有条件的官方 API 备用传输：
+
+- 只在实际验证失败节点正是 raw.giteeusercontent.com:443 且失败确属 TLS、原始地址为无凭据/查询/片段且路径无歧义的 HTTPS gitee.com/{owner}/{repo}/raw/{ref}/{path} 时尝试一次。仅支持当前有效 HTTPS 订阅明确声明的主 spider 包；需要其原本声明的有效 MD5（字面值或由严格 HTTPS 获取的校验值）。未声明校验值、旧配置、未绑定站点包或其他 TLS 错误均不触发。
+- 只访问 Gitee 官方 HTTPS API 的 contents（同一 owner/repo/ref/path）；如公开返回文件元数据而无正文，仅可请求该元数据对应的官方 git/blobs/{sha}。独立客户端使用平台默认 CA、主机名校验及系统网络；不携带订阅/仓库令牌、Cookie、应用自定义认证头或代理认证，不跟任何 HTTP 重定向，不使用 download_url，不越过 401/403/404/429 等访问限制。服务文档：https://gitee.com/api/v5/swagger_doc 。
+- 文件上限 8 MiB，JSON 解码上限约 11 MiB，总 API 时间预算15秒。严格验证文件类型、原始路径、声明大小、标准 Base64、同一官方 Git blob 对象 SHA-1/SHA-256 以及原本期望的 MD5。MD5 用于同一官方源的内容一致性另检，不是独立发布者签名或全局信任授权。只有这些检查成功才写入既有私有暂存文件并继续上游 JarArtifact 原有 ZIP/DEX 检查、摘要、原子安装与失败缓存回退。
+- 状态及详细日志 jar_fallback 事件报告 gitee_api_ok（仅表示备用传输内容通过校验，最终是否可加载看 jarReady）、gitee_api_no_checksum（原源绑定或可靠校验前提不足）、gitee_api_not_applicable（不满足严格路线/路径）、gitee_api_denied（无权限/不存在/限流）、gitee_api_http、gitee_api_tls、gitee_api_timeout、gitee_api_malformed、gitee_api_too_large、gitee_api_mismatch、gitee_api_io、gitee_api_archive_invalid。失败继续保留原始 TLS 诊断，并不降低证书验证。
+- 真实用户配置的 JAR 路径形状、声明校验值及该官方 API 的实际内容/权限/大小未实测，不能据实现或离线夹具通过认定实际播放恢复。不会为验收下载或执行未知插件。

@@ -8,7 +8,7 @@ import os
 
 HERE = Path(__file__).resolve().parent
 PACKAGE = "com.fongmi.android.tv.server.process"
-NAMES = ["LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
+NAMES = ["LumiGiteeFallback", "LumiGiteeHttp", "LumiTrace", "LumiSignatures", "LumiDiagnostics", "LumiSources", "LumiTrust", "LumiBridgeService", "LumiBootReceiver", "LumiBridgeActivity"]
 
 def edit_once(text, old, new):
     if text.count(new) == 1: return text
@@ -62,6 +62,11 @@ def prepare(root, check=False):
     # Existing source remains the authority; these wrappers only emit bounded metadata.
     jar=file("app/src/main/java/com/fongmi/android/tv/api/loader/JarLoader.java")
     j=jar.read_text()
+    fallback=PACKAGE+".LumiGiteeFallback"
+    api=PACKAGE+".LumiGiteeHttp"
+    j=edit_once(j,'fetch(key, jar, checksum(declared), (file, sha) -> load(key, file, sha));','fetch(key, jar, checksum(declared), declared, (file, sha) -> load(key, file, sha));')
+    j=edit_once(j,'fetch(key, address, checksum(declared), (fetched, sha) -> now[0] = sha);','fetch(key, address, checksum(declared), declared, (fetched, sha) -> now[0] = sha);')
+
     for signature,wrapper in [
         ('private static String checksum(String declared) {',f"""private static String checksum(String declared) {{
         try ({trace}.Span span={trace}.span("jar_checksum")) {{
@@ -70,13 +75,13 @@ def prepare(root, check=False):
         }}
     }}
     private static String lumiChecksum(String declared) {{"""),
-        ('private void fetch(String key, String address, String md5, JarArtifact.Loader loader) {',f"""private void fetch(String key, String address, String md5, JarArtifact.Loader loader) {{
+        ('private void fetch(String key, String address, String md5, JarArtifact.Loader loader) {',f"""private void fetch(String key, String address, String md5, String declared, JarArtifact.Loader loader) {{
         try ({trace}.Span span={trace}.span("jar_download")) {{
-            try {{ lumiFetch(key,address,md5,loader);span.success(); }}
+            try {{ lumiFetch(key,address,md5,declared,loader);span.success(); }}
             catch(RuntimeException | Error failure) {{ span.fail(failure);throw failure; }}
         }}
     }}
-    private void lumiFetch(String key, String address, String md5, JarArtifact.Loader loader) {{"""),
+    private void lumiFetch(String key, String address, String md5, String declared, JarArtifact.Loader loader) {{"""),
         ('private void invokeInit(DexClassLoader loader, String pack) {',f"""private void invokeInit(DexClassLoader loader, String pack) {{
         try ({trace}.Span span={trace}.span("jar_init")) {{
             try {{ lumiInvokeInit(loader,pack);span.success(); }}
@@ -85,6 +90,25 @@ def prepare(root, check=False):
     }}
     private void lumiInvokeInit(DexClassLoader loader, String pack) {{""")]:
         j=edit_once(j,signature,wrapper)
+    original='        try {\n            JarArtifact.load(Path.jar(address), key, md5, System.currentTimeMillis(), destination -> {'
+    j=edit_once(j,original,f'        final java.util.concurrent.atomic.AtomicReference<{fallback}.Result> alternate = new java.util.concurrent.atomic.AtomicReference<>();\n'+original)
+    old='if (e.getCause() instanceof IOException io) throw io;'
+    j=edit_once(j,old,f"""if (e.getCause() instanceof IOException io) {{
+                        {fallback}.Result remembered=alternate.get();
+                        if(remembered==null) {{
+                            if(!{fallback}.targetFailure(io))throw io;
+                            long fallbackAt=android.os.SystemClock.elapsedRealtime();
+                            remembered={fallback}.recover({PACKAGE}.LumiDiagnostics.giteePublisher(address,declared),address,declared,md5,io,destination,{api}::get);
+                            alternate.set(remembered);
+                            {trace}.fallback(remembered.code,fallbackAt);
+                            if(remembered=={fallback}.Result.OK)return;
+                        }} else if(remembered=={fallback}.Result.OK) {{
+                            remembered={fallback}.Result.ARCHIVE_INVALID;
+                            alternate.set(remembered);{trace}.fallback(remembered.code,android.os.SystemClock.elapsedRealtime());
+                        }}
+                        {fallback}.attach(io,remembered);
+                        throw io;
+                    }}""")
     cached='if (sha != null) {\n                load(key, target, sha);'
     j=edit_once(j,cached,cached+'\n                '+trace+'.cache("cache_preferred_verified",true);')
     planned[jar]=j
